@@ -155,6 +155,16 @@ func runContract(t *testing.T, newQ func(t *testing.T) Queue) {
 		}
 	})
 
+	t.Run("PayloadLimit", func(t *testing.T) {
+		q := newQ(t)
+		if _, err := q.Enqueue(make([]byte, MaxPayload+1)); !errors.Is(err, ErrPayloadTooLarge) {
+			t.Fatalf("Enqueue oversized = %v, want ErrPayloadTooLarge", err)
+		}
+		if s := q.Stats(); s != (Stats{}) {
+			t.Fatalf("Stats = %+v, want empty", s)
+		}
+	})
+
 	t.Run("ClosedRejectsOps", func(t *testing.T) {
 		q := newQ(t)
 		mustEnqueue(t, q, "x")

@@ -26,6 +26,11 @@ type record struct {
 	token   uint64 // claim/ack/nack: lease token
 	at      int64  // enqueue: EnqueuedAt in unix nanos
 	payload []byte // enqueue
+
+	// Reserved for compacted logs (snapshot/task records). Present now so the
+	// on-disk format does not change when compaction lands.
+	attempts uint32
+	done     uint64
 }
 
 // state is the deterministic core of a queue. It does no I/O, takes no locks

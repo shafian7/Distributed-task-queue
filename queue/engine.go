@@ -60,6 +60,9 @@ func (e *engine) Enqueue(payload []byte) (TaskID, error) {
 	if err := e.usable(); err != nil {
 		return "", err
 	}
+	if len(payload) > MaxPayload {
+		return "", ErrPayloadTooLarge
+	}
 	seq := e.st.nextID + 1
 	err := e.commit(record{
 		kind:    kindEnqueue,

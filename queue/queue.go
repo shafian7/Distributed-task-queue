@@ -56,7 +56,14 @@ var (
 	ErrLeaseLost = errors.New("queue: lease lost or invalid")
 	// ErrClosed means the queue has been closed.
 	ErrClosed = errors.New("queue: closed")
+	// ErrPayloadTooLarge means the payload exceeds MaxPayload.
+	ErrPayloadTooLarge = errors.New("queue: payload too large")
 )
+
+// MaxPayload is the largest payload any backend accepts. A fixed bound lets
+// the log reader treat an absurd record length as damage rather than trying
+// to allocate it.
+const MaxPayload = 16 << 20
 
 // Queue is the contract every backend implements. All methods are safe for
 // concurrent use.
