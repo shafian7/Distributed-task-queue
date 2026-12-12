@@ -18,6 +18,7 @@ var ErrLocked = errors.New("queue: log is locked by another opener")
 // returned to the tail of the queue on open, keeping their attempt counts.
 type Disk struct {
 	*engine
+	wal      *wal
 	lock     *os.File
 	recovery RecoveryInfo
 }
@@ -31,13 +32,17 @@ func OpenDisk(path string) (*Disk, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := removeStaleCompaction(path); err != nil {
+		unlockFile(lock)
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
 	st := newState()
 	w, info, err := openWAL(path, st.apply)
 	if err != nil {
 		unlockFile(lock)
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
-	d := &Disk{engine: newEngine(st, w), lock: lock, recovery: info}
+	d := &Disk{engine: newEngine(st, w), wal: w, lock: lock, recovery: info}
 
 	// Whoever held these leases is gone, so release them. This is logged, not
 	// just applied, so the next replay sees the same history we act on.
@@ -51,6 +56,31 @@ func OpenDisk(path string) (*Disk, error) {
 		}
 	}
 	return d, nil
+}
+
+// Compact rewrites the log to hold only live state: one snapshot record plus
+// one record per pending or in-flight task. Acked tasks and their history are
+// dropped. Leases stay valid across compaction, and it is safe to crash at any
+// point during it. Other operations wait while it runs.
+func (d *Disk) Compact() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.usable(); err != nil {
+		return err
+	}
+	fatal, err := d.wal.replaceWith(d.st.snapshot())
+	if fatal {
+		d.broken = fmt.Errorf("queue: compaction could not be made durable, reopen required: %w", err)
+		return d.broken
+	}
+	return err
+}
+
+// LogSize reports the log file's current size in bytes.
+func (d *Disk) LogSize() int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.wal.fileSize()
 }
 
 // Recovery reports what opening the log found.

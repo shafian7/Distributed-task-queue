@@ -155,6 +155,7 @@ func scanFrames(r io.Reader, start, size int64, fn func(record) error) (valid in
 // wal is an append-only log file. Every append is fsynced before it returns.
 // It is not safe for concurrent use; the engine serializes access.
 type wal struct {
+	path string
 	f    *os.File
 	size int64 // offset of the next frame; everything before it is durable
 	buf  []byte
@@ -169,7 +170,7 @@ func openWAL(path string, fn func(record) error) (*wal, RecoveryInfo, error) {
 	if err != nil {
 		return nil, RecoveryInfo{}, err
 	}
-	w := &wal{f: f}
+	w := &wal{path: path, f: f}
 	info, err := w.recover(path, fn)
 	if err != nil {
 		f.Close()
@@ -268,6 +269,79 @@ func (w *wal) append(r record) error {
 }
 
 func (w *wal) close() error { return w.f.Close() }
+
+// compactSuffix names the temporary file a rewrite builds before renaming it
+// over the log. One left behind by a crash is incomplete by definition.
+const compactSuffix = ".compact"
+
+// replaceWith atomically swaps the log's contents for recs: write a new file,
+// fsync it, rename it over the log, fsync the directory.
+//
+// A crash at any point leaves either the complete old log or the complete new
+// one, and both describe the same state. If an error is returned with
+// fatal == false, the old log is still in use and nothing changed. fatal ==
+// true means the rename happened but could not be made durable, so which file
+// survives a crash is unknown and the caller must stop writing.
+func (w *wal) replaceWith(recs []record) (fatal bool, err error) {
+	tmp := w.path + compactSuffix
+	f, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return false, err
+	}
+	abort := func(err error) (bool, error) {
+		f.Close()
+		os.Remove(tmp)
+		return false, err
+	}
+
+	bw := bufio.NewWriterSize(f, 1<<20)
+	size := int64(len(logMagic))
+	if _, err := bw.Write(logMagic); err != nil {
+		return abort(err)
+	}
+	var buf []byte
+	for _, r := range recs {
+		if buf, err = appendFrame(buf[:0], r); err != nil {
+			return abort(err)
+		}
+		if _, err := bw.Write(buf); err != nil {
+			return abort(err)
+		}
+		size += int64(len(buf))
+	}
+	if err := bw.Flush(); err != nil {
+		return abort(err)
+	}
+	if err := f.Sync(); err != nil {
+		return abort(err)
+	}
+	if err := os.Rename(tmp, w.path); err != nil {
+		return abort(err)
+	}
+
+	// The new file is now the log. Keep its descriptor (opened read-write) for
+	// future appends; the old descriptor points at an unlinked file.
+	old := w.f
+	w.f, w.size = f, size
+	old.Close()
+	if err := syncDir(filepath.Dir(w.path)); err != nil {
+		return true, err
+	}
+	return false, nil
+}
+
+// removeStaleCompaction deletes a temporary file left by a crash mid-rewrite.
+// The caller must hold the log's lock.
+func removeStaleCompaction(path string) error {
+	err := os.Remove(path + compactSuffix)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// fileSize reports the log's current size in bytes.
+func (w *wal) fileSize() int64 { return w.size }
 
 func syncDir(dir string) error {
 	d, err := os.Open(dir)

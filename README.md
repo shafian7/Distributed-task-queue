@@ -4,8 +4,9 @@ A distributed task queue in Go that aims for **effectively-once execution under
 worker failure**, and proves it with a chaos test that kills workers at the worst
 possible moments.
 
-> **Status: work in progress.** Phase 1 and part of phase 2 are done (see
-> [Roadmap](#roadmap)). Features listed under later phases are planned, not built.
+> **Status: work in progress.** Phases 1 and 2 are done: a single-process queue
+> that persists to disk and survives crashes (see [Roadmap](#roadmap)). Features
+> listed under later phases are planned, not built.
 
 ## Why "effectively-once"
 
@@ -60,6 +61,11 @@ rather than relying on random timing.
   keeping their attempt counts. That release is itself written to the log as a
   `recover` record, so every later replay sees the same history. A lock file
   stops two processes from appending to the same log.
+- **Compaction.** `Compact` rewrites the log as one `snapshot` record plus one
+  record per live task, dropping finished work. It writes a temp file, fsyncs
+  it, renames it over the log, then fsyncs the directory. A crash at any point
+  leaves either the complete old log or the complete new one, and a leftover
+  temp file is deleted on open. Leases stay valid across compaction.
 - **Leases and fencing.** `Claim` returns a `Lease` carrying a strictly
   increasing token, and `Ack`/`Nack` with a stale token fail with
   `ErrLeaseLost`. Tokens keep increasing across restarts, so a lease from
@@ -105,16 +111,20 @@ Highlights:
   as fast as it can and is SIGKILLed (by its exact PID) at a random moment,
   three times over the same log. Every operation it reported must survive.
   This covers process death. Power loss also depends on fsync reaching the
-  disk, which a test inside a container can't simulate.
+  disk, which a test inside a container can't simulate. A second variant
+  compacts every 7 operations; in testing, about 1 kill in 15 lands inside a
+  compaction.
+- **Compaction test** (`queue/compact_test.go`): after 3,000 random operations,
+  replaying the compacted log must rebuild a state identical to the live one.
 
 ## Roadmap
 
 - [x] **1. In-memory queue**: claim/ack API, fencing tokens, contract tests
-- [ ] **2. Disk persistence**: survives restart
+- [x] **2. Disk persistence**: survives restart
   - [x] Replayable state machine
   - [x] CRC-framed write-ahead log with torn-tail recovery
   - [x] Disk-backed queue, restart tests, SIGKILL durability test
-  - [ ] Log compaction
+  - [x] Crash-safe log compaction
 - [ ] **3. Multi-worker** with leases and visibility timeout
 - [ ] **4. Idempotency layer**
 - [ ] **5. Dead-letter queue** with exponential backoff

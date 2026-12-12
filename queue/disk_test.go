@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -140,6 +141,7 @@ func TestHelperChildWorkload(t *testing.T) {
 	if path == "" {
 		t.Skip("helper process for TestSIGKILLDurability")
 	}
+	compactEvery, _ := strconv.Atoi(os.Getenv("DTQ_CHILD_COMPACT_EVERY"))
 	q, err := OpenDisk(path)
 	if err != nil {
 		fmt.Println("ERR", err)
@@ -158,6 +160,12 @@ func TestHelperChildWorkload(t *testing.T) {
 				fmt.Println("A", c.Task.ID)
 			}
 		}
+		if compactEvery > 0 && i%compactEvery == compactEvery-1 {
+			if err := q.Compact(); err != nil {
+				fmt.Println("ERR", err)
+				os.Exit(2)
+			}
+		}
 	}
 	os.Exit(3) // the parent should have killed us long ago
 }
@@ -168,7 +176,13 @@ func TestHelperChildWorkload(t *testing.T) {
 // The child may also have completed one operation it never got to report
 // (killed between the fsync and the print), so each round allows exactly one
 // unreported enqueue and one unreported ack, and no more.
-func TestSIGKILLDurability(t *testing.T) {
+func TestSIGKILLDurability(t *testing.T) { runKillRounds(t, 0) }
+
+// Same, but the child compacts every 7 operations, so many kills land inside
+// a compaction: while writing the new file, around the rename, or after.
+func TestSIGKILLDuringCompaction(t *testing.T) { runKillRounds(t, 7) }
+
+func runKillRounds(t *testing.T, compactEvery int) {
 	if os.Getenv("DTQ_CHILD_LOG") != "" {
 		t.Skip("running as child")
 	}
@@ -183,7 +197,7 @@ func TestSIGKILLDurability(t *testing.T) {
 	for round := 1; round <= rounds; round++ {
 		killAt := 50 + rng.Intn(250)
 		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperChildWorkload$", "-test.count=1")
-		cmd.Env = append(os.Environ(), "DTQ_CHILD_LOG="+path)
+		cmd.Env = append(os.Environ(), "DTQ_CHILD_LOG="+path, fmt.Sprintf("DTQ_CHILD_COMPACT_EVERY=%d", compactEvery))
 		var stderr strings.Builder
 		cmd.Stderr = &stderr
 		out, err := cmd.StdoutPipe()
@@ -221,7 +235,11 @@ func TestSIGKILLDurability(t *testing.T) {
 		if !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
 			t.Fatalf("round %d: child was not SIGKILLed (state %v) %s\nstderr:\n%s", round, cmd.ProcessState, childErr, stderr.String())
 		}
-		t.Logf("round %d: killed pid %d after %d enqueues", round, cmd.Process.Pid, seen)
+		midCompaction := ""
+		if _, err := os.Stat(path + compactSuffix); err == nil {
+			midCompaction = " (mid-compaction: temp file left behind)"
+		}
+		t.Logf("round %d: killed pid %d after %d enqueues%s", round, cmd.Process.Pid, seen, midCompaction)
 	}
 
 	d := openDisk(t, path)

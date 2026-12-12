@@ -16,6 +16,10 @@ const (
 	kindAck     kind = 3 // in-flight -> done
 	kindNack    kind = 4 // in-flight -> tail of pending
 	kindRecover kind = 5 // every in-flight task -> tail of pending, in token order
+
+	// Compacted logs start with one snapshot, then one task record per live task.
+	kindSnapshot kind = 6 // counters: seq=nextID, token=nextToken, done
+	kindTask     kind = 7 // one live task; token 0 = pending, else in flight under token
 )
 
 // record is one state transition. Every mutation of a queue is expressed as a
@@ -125,8 +129,67 @@ func (s *state) apply(r record) error {
 		}
 		clear(s.inFlight)
 
+	case kindSnapshot:
+		if s.nextID != 0 || s.nextToken != 0 || s.done != 0 || len(s.pending) != 0 || len(s.inFlight) != 0 {
+			return fmt.Errorf("snapshot: must be the first record of a log")
+		}
+		s.nextID, s.nextToken, s.done = r.seq, r.token, int(r.done)
+
+	case kindTask:
+		if r.id == "" {
+			return fmt.Errorf("task: empty id")
+		}
+		if _, dup := s.inFlight[r.id]; dup {
+			return fmt.Errorf("task %s: already in flight", r.id)
+		}
+		if r.token > s.nextToken {
+			return fmt.Errorf("task %s: token %d beyond snapshot's %d", r.id, r.token, s.nextToken)
+		}
+		t := &Task{
+			ID:         r.id,
+			Payload:    r.payload,
+			Attempts:   int(r.attempts),
+			EnqueuedAt: time.Unix(0, r.at).UTC(),
+		}
+		if r.token == 0 {
+			s.pending = append(s.pending, t)
+		} else {
+			s.inFlight[r.id] = &held{task: t, token: r.token}
+		}
+
 	default:
 		return fmt.Errorf("unknown record kind %d", r.kind)
 	}
 	return nil
+}
+
+// snapshot returns records that rebuild exactly this state when applied to an
+// empty one: the counters, then pending tasks in queue order, then in-flight
+// tasks with their lease tokens (in token order, so output is deterministic).
+// Records share payload slices with the state; callers must not modify them.
+func (s *state) snapshot() []record {
+	recs := make([]record, 0, 1+len(s.pending)+len(s.inFlight))
+	recs = append(recs, record{kind: kindSnapshot, seq: s.nextID, token: s.nextToken, done: uint64(s.done)})
+	taskRec := func(t *Task, token uint64) record {
+		return record{
+			kind:     kindTask,
+			id:       t.ID,
+			token:    token,
+			at:       t.EnqueuedAt.UnixNano(),
+			attempts: uint32(t.Attempts),
+			payload:  t.Payload,
+		}
+	}
+	for _, t := range s.pending {
+		recs = append(recs, taskRec(t, 0))
+	}
+	hs := make([]*held, 0, len(s.inFlight))
+	for _, h := range s.inFlight {
+		hs = append(hs, h)
+	}
+	sort.Slice(hs, func(i, j int) bool { return hs[i].token < hs[j].token })
+	for _, h := range hs {
+		recs = append(recs, taskRec(h.task, h.token))
+	}
+	return recs
 }
