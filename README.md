@@ -85,6 +85,14 @@ clock decides expiry, workers' clocks can be wrong without breaking anything.
   applied, and only the caller can decide what to do (phase 4 handles this).
   `cmd/broker` adds a background reaper, size-gated periodic compaction, and
   clean shutdown on SIGTERM.
+- **Worker.** `worker.Run` claims tasks, runs the handler, and acks or nacks.
+  While a handler runs, a background renewer extends the lease every third of
+  its length. If renewal reports the lease lost, the handler's context is
+  cancelled (cause `worker.ErrLeaseLost`) and the result is not acked. Renewal
+  timing uses the lease's `TTL` on the worker's own clock, never the broker's
+  `Deadline`, so clock skew between machines can't cause lost leases.
+  Handler panics become nacks; an unreachable broker means exponential backoff;
+  SIGTERM finishes in-flight tasks before exiting.
 - **Leases, visibility timeout and fencing.** `Claim` returns a `Lease` with a
   strictly increasing token and a deadline (default 30s,
   `WithVisibilityTimeout`). The deadline is authoritative: at that instant the
@@ -103,7 +111,14 @@ Run a broker (writes its log under `data/`):
 go run ./cmd/broker -addr :8080 -data data/queue.log -visibility 30s
 ```
 
-Then from any process:
+Run workers (each appends one line per completed side effect to the
+effects file; the demo payload is `{"work_ms": 50, "fail_attempts": 0}`):
+
+```sh
+go run ./cmd/worker -broker http://localhost:8080 -concurrency 4 -effects data/effects.log
+```
+
+Or use the queue directly from Go:
 
 ```go
 q := broker.NewClient("http://localhost:8080", nil)
@@ -168,7 +183,7 @@ Highlights:
 - [ ] **3. Multi-worker** with leases and visibility timeout
   - [x] Lease deadlines, `Extend`, expiry and reaping in the core
   - [x] Broker HTTP API and Go client
-  - [ ] Worker loop with background lease renewal
+  - [x] Worker loop with background lease renewal
   - [ ] Multi-process test: kill workers, verify redelivery
 - [ ] **4. Idempotency layer**
 - [ ] **5. Dead-letter queue** with exponential backoff
@@ -180,6 +195,8 @@ Highlights:
 
 ```
 cmd/broker/     the broker program: HTTP server, reaper, compaction
+cmd/worker/     the worker program with a demo handler that records side effects
+worker/         claim/handle/ack loop with background lease renewal
 broker/
   protocol.go   wire types and error codes
   server.go     HTTP handler over any queue.Queue

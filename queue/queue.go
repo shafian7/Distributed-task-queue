@@ -35,10 +35,15 @@ type Task struct {
 // Deadline is when the lease dies, by the queue's clock. At or after it the
 // lease is lost even if nobody else has claimed the task yet: a worker must
 // finish or Extend in time.
+//
+// TTL is the lease's length when it was granted. A remote worker should time
+// its renewals from TTL on its own clock, never by comparing its clock with
+// Deadline: the two machines' clocks may disagree.
 type Lease struct {
 	TaskID   TaskID
 	Token    uint64
 	Deadline time.Time
+	TTL      time.Duration
 }
 
 // Claimed is the result of a successful Claim.

@@ -33,6 +33,7 @@ type wireLease struct {
 	TaskID   queue.TaskID `json:"task_id"`
 	Token    uint64       `json:"token"`
 	Deadline time.Time    `json:"deadline"`
+	TTLNanos int64        `json:"ttl_ns"`
 }
 
 type enqueueRequest struct {
@@ -103,9 +104,9 @@ var codeErrors = []struct {
 }
 
 func toWireLease(l queue.Lease) wireLease {
-	return wireLease{TaskID: l.TaskID, Token: l.Token, Deadline: l.Deadline}
+	return wireLease{TaskID: l.TaskID, Token: l.Token, Deadline: l.Deadline, TTLNanos: int64(l.TTL)}
 }
 
 func (w wireLease) lease() queue.Lease {
-	return queue.Lease{TaskID: w.TaskID, Token: w.Token, Deadline: w.Deadline}
+	return queue.Lease{TaskID: w.TaskID, Token: w.Token, Deadline: w.Deadline, TTL: time.Duration(w.TTLNanos)}
 }

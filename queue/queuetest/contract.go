@@ -255,6 +255,9 @@ func Run(t *testing.T, newQ Factory) {
 		if want := clk.Now().Add(vis); !c.Lease.Deadline.Equal(want) {
 			t.Fatalf("Deadline = %v, want %v", c.Lease.Deadline, want)
 		}
+		if c.Lease.TTL != vis {
+			t.Fatalf("TTL = %v, want %v", c.Lease.TTL, vis)
+		}
 	})
 
 	t.Run("AckJustBeforeDeadline", func(t *testing.T) {
@@ -313,7 +316,7 @@ func Run(t *testing.T, newQ Factory) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if renewed.Token != c.Lease.Token || !renewed.Deadline.Equal(clk.Now().Add(vis)) {
+		if renewed.Token != c.Lease.Token || !renewed.Deadline.Equal(clk.Now().Add(vis)) || renewed.TTL != vis {
 			t.Fatalf("renewed = %+v", renewed)
 		}
 		clk.Advance(8 * time.Second) // past the original deadline

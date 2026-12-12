@@ -100,7 +100,7 @@ func (e *engine) Claim() (Claimed, error) {
 	}
 	out := *head
 	out.Payload = append([]byte(nil), head.Payload...) // caller can't mutate our copy
-	return Claimed{Task: out, Lease: Lease{TaskID: head.ID, Token: token, Deadline: deadline}}, nil
+	return Claimed{Task: out, Lease: Lease{TaskID: head.ID, Token: token, Deadline: deadline, TTL: e.visibility}}, nil
 }
 
 func (e *engine) Ack(l Lease) error  { return e.release(kindAck, l) }
@@ -135,7 +135,7 @@ func (e *engine) Extend(l Lease, d time.Duration) (Lease, error) {
 	if err := e.commit(record{kind: kindExtend, id: l.TaskID, token: l.Token, at: deadline.UnixNano()}); err != nil {
 		return Lease{}, err
 	}
-	l.Deadline = deadline
+	l.Deadline, l.TTL = deadline, d
 	return l, nil
 }
 
