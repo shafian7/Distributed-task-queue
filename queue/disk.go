@@ -14,8 +14,10 @@ var ErrLocked = errors.New("queue: log is locked by another opener")
 // before it returns, so anything a caller saw succeed survives a crash.
 //
 // Only one Disk may have a given log open at a time (enforced by a lock file
-// next to it). Tasks that were in flight when the previous opener died are
-// returned to the tail of the queue on open, keeping their attempt counts.
+// next to it). Leases survive a restart: a task in flight when the process
+// stopped stays leased until its deadline, so a worker that is still alive
+// (talking to a restarted broker) can finish and ack it. If nobody does, it
+// expires and is redelivered like any other lost lease.
 type Disk struct {
 	*engine
 	wal      *wal
@@ -27,7 +29,7 @@ var _ Queue = (*Disk)(nil)
 
 // OpenDisk opens or creates the queue log at path. A torn tail left by a
 // crash is truncated; any other damage fails with ErrCorrupt.
-func OpenDisk(path string) (*Disk, error) {
+func OpenDisk(path string, opts ...Option) (*Disk, error) {
 	lock, err := lockFile(path + ".lock")
 	if err != nil {
 		return nil, err
@@ -42,20 +44,7 @@ func OpenDisk(path string) (*Disk, error) {
 		unlockFile(lock)
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
-	d := &Disk{engine: newEngine(st, w), wal: w, lock: lock, recovery: info}
-
-	// Whoever held these leases is gone, so release them. This is logged, not
-	// just applied, so the next replay sees the same history we act on.
-	if len(st.inFlight) > 0 {
-		d.mu.Lock()
-		err := d.commit(record{kind: kindRecover})
-		d.mu.Unlock()
-		if err != nil {
-			d.Close()
-			return nil, fmt.Errorf("open %s: recover in-flight tasks: %w", path, err)
-		}
-	}
-	return d, nil
+	return &Disk{engine: newEngine(st, w, opts...), wal: w, lock: lock, recovery: info}, nil
 }
 
 // Compact rewrites the log to hold only live state: one snapshot record plus

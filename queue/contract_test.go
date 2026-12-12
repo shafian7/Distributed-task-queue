@@ -6,11 +6,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // runContract exercises behavior every Queue backend must have.
 // Later phases call it with their own factories.
-func runContract(t *testing.T, newQ func(t *testing.T) Queue) {
+func runContract(t *testing.T, newQ func(t *testing.T, opts ...Option) Queue) {
 	t.Run("EmptyClaim", func(t *testing.T) {
 		q := newQ(t)
 		if _, err := q.Claim(); !errors.Is(err, ErrEmpty) {
@@ -230,6 +231,145 @@ func runContract(t *testing.T, newQ func(t *testing.T) Queue) {
 		}
 	})
 
+	// --- Leases and visibility timeout, all on a hand-moved clock. ---
+
+	const vis = 10 * time.Second
+	leased := func(t *testing.T) (Queue, *fakeClock) {
+		clk := newFakeClock()
+		return newQ(t, WithClock(clk.Now), WithVisibilityTimeout(vis)), clk
+	}
+
+	t.Run("ClaimSetsDeadline", func(t *testing.T) {
+		q, clk := leased(t)
+		mustEnqueue(t, q, "x")
+		c := mustClaim(t, q)
+		if want := clk.Now().Add(vis); !c.Lease.Deadline.Equal(want) {
+			t.Fatalf("Deadline = %v, want %v", c.Lease.Deadline, want)
+		}
+	})
+
+	t.Run("AckJustBeforeDeadline", func(t *testing.T) {
+		q, clk := leased(t)
+		mustEnqueue(t, q, "x")
+		c := mustClaim(t, q)
+		clk.Advance(vis - time.Nanosecond)
+		if err := q.Ack(c.Lease); err != nil {
+			t.Fatalf("Ack 1ns before deadline: %v", err)
+		}
+	})
+
+	// The deadline is exclusive and authoritative: at that instant the lease is
+	// dead, even though nobody else has claimed the task yet.
+	t.Run("AckAtDeadlineFails", func(t *testing.T) {
+		q, clk := leased(t)
+		mustEnqueue(t, q, "x")
+		c := mustClaim(t, q)
+		clk.Advance(vis)
+		if err := q.Ack(c.Lease); !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("Ack at deadline = %v, want ErrLeaseLost", err)
+		}
+		if s := q.Stats(); s != (Stats{Pending: 1}) {
+			t.Fatalf("Stats = %+v, want the task back in pending", s)
+		}
+	})
+
+	// The core redelivery path: a worker vanishes, its lease expires, someone
+	// else gets the task, and the vanished worker is fenced out if it returns.
+	t.Run("ExpiredLeaseIsRedelivered", func(t *testing.T) {
+		q, clk := leased(t)
+		mustEnqueue(t, q, "x")
+		zombie := mustClaim(t, q)
+		if _, err := q.Claim(); !errors.Is(err, ErrEmpty) {
+			t.Fatalf("Claim while leased = %v, want ErrEmpty", err)
+		}
+		clk.Advance(vis)
+		fresh := mustClaim(t, q)
+		if fresh.Task.ID != zombie.Task.ID || fresh.Task.Attempts != 2 || fresh.Lease.Token <= zombie.Lease.Token {
+			t.Fatalf("redelivered %+v / %+v after %+v", fresh.Task, fresh.Lease, zombie.Lease)
+		}
+		if err := q.Ack(zombie.Lease); !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("zombie Ack = %v, want ErrLeaseLost", err)
+		}
+		if err := q.Ack(fresh.Lease); err != nil {
+			t.Fatalf("Ack by current holder: %v", err)
+		}
+	})
+
+	t.Run("ExtendKeepsLeaseAlive", func(t *testing.T) {
+		q, clk := leased(t)
+		mustEnqueue(t, q, "x")
+		c := mustClaim(t, q)
+		clk.Advance(8 * time.Second)
+		renewed, err := q.Extend(c.Lease, vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if renewed.Token != c.Lease.Token || !renewed.Deadline.Equal(clk.Now().Add(vis)) {
+			t.Fatalf("renewed = %+v", renewed)
+		}
+		clk.Advance(8 * time.Second) // past the original deadline
+		if _, err := q.Claim(); !errors.Is(err, ErrEmpty) {
+			t.Fatalf("Claim of extended task = %v, want ErrEmpty", err)
+		}
+		if err := q.Ack(renewed); err != nil {
+			t.Fatalf("Ack after extend: %v", err)
+		}
+	})
+
+	t.Run("ExtendRules", func(t *testing.T) {
+		q, clk := leased(t)
+		mustEnqueue(t, q, "x")
+		c := mustClaim(t, q)
+		if _, err := q.Extend(c.Lease, 0); !errors.Is(err, ErrInvalidDuration) {
+			t.Fatalf("Extend(0) = %v, want ErrInvalidDuration", err)
+		}
+		clk.Advance(vis)
+		if _, err := q.Extend(c.Lease, vis); !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("Extend expired = %v, want ErrLeaseLost", err)
+		}
+	})
+
+	t.Run("NackAfterDeadlineFails", func(t *testing.T) {
+		q, clk := leased(t)
+		mustEnqueue(t, q, "x")
+		c := mustClaim(t, q)
+		clk.Advance(vis + time.Second)
+		if err := q.Nack(c.Lease); !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("Nack expired = %v, want ErrLeaseLost", err)
+		}
+		if c2 := mustClaim(t, q); c2.Task.Attempts != 2 {
+			t.Fatalf("Attempts = %d, want 2", c2.Task.Attempts)
+		}
+	})
+
+	t.Run("ReapReturnsExpiredInClaimOrder", func(t *testing.T) {
+		q, clk := leased(t)
+		for i := 0; i < 4; i++ {
+			mustEnqueue(t, q, fmt.Sprint(i))
+		}
+		var held []Claimed
+		for i := 0; i < 3; i++ {
+			held = append(held, mustClaim(t, q))
+		}
+		clk.Advance(vis / 2)
+		if _, err := q.Extend(held[1].Lease, vis); err != nil { // keep the middle one
+			t.Fatal(err)
+		}
+		clk.Advance(vis / 2)
+		n, err := q.Reap()
+		if err != nil || n != 2 {
+			t.Fatalf("Reap = %d, %v; want 2", n, err)
+		}
+		if s := q.Stats(); s != (Stats{Pending: 3, InFlight: 1}) {
+			t.Fatalf("Stats = %+v", s)
+		}
+		order := []TaskID{mustClaim(t, q).Task.ID, mustClaim(t, q).Task.ID, mustClaim(t, q).Task.ID}
+		want := []TaskID{"t-00000004", held[0].Task.ID, held[2].Task.ID}
+		if fmt.Sprint(order) != fmt.Sprint(want) {
+			t.Fatalf("claim order after reap = %v, want %v", order, want)
+		}
+	})
+
 	t.Run("ProcessOne", func(t *testing.T) {
 		q := newQ(t)
 		mustEnqueue(t, q, "ok")
@@ -276,4 +416,26 @@ func mustClaim(t *testing.T, q Queue) Claimed {
 		t.Fatalf("Claim: %v", err)
 	}
 	return c
+}
+
+// fakeClock is a hand-driven clock for lease tests.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{now: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
 }

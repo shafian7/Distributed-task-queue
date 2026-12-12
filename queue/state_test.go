@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"reflect"
 	"testing"
+	"time"
 )
 
 // recordingSink captures every record an engine commits.
@@ -17,12 +18,13 @@ func (s *recordingSink) close() error          { return nil }
 // This is the property disk recovery depends on.
 func TestReplayReproducesState(t *testing.T) {
 	rec := &recordingSink{}
-	e := newEngine(newState(), rec)
+	clk := newFakeClock()
+	e := newEngine(newState(), rec, WithClock(clk.Now), WithVisibilityTimeout(5*time.Second))
 	rng := rand.New(rand.NewSource(1))
 	var leases []Lease
 
 	for i := 0; i < 5000; i++ {
-		switch op := rng.Intn(10); {
+		switch op := rng.Intn(12); {
 		case op < 4:
 			if _, err := e.Enqueue([]byte(fmt.Sprint(i))); err != nil {
 				t.Fatal(err)
@@ -31,7 +33,14 @@ func TestReplayReproducesState(t *testing.T) {
 			if c, err := e.Claim(); err == nil {
 				leases = append(leases, c.Lease)
 			}
-		case len(leases) > 0:
+		case op == 10:
+			clk.Advance(time.Duration(rng.Intn(3000)) * time.Millisecond) // leases expire
+		case op == 11 && len(leases) > 0:
+			j := rng.Intn(len(leases))
+			if l, err := e.Extend(leases[j], 5*time.Second); err == nil {
+				leases[j] = l
+			}
+		case op < 10 && len(leases) > 0:
 			j := rng.Intn(len(leases))
 			l := leases[j]
 			leases = append(leases[:j], leases[j+1:]...)
@@ -40,6 +49,16 @@ func TestReplayReproducesState(t *testing.T) {
 			} else {
 				_ = e.Nack(l)
 			}
+		}
+	}
+
+	counts := map[kind]int{}
+	for _, r := range rec.recs {
+		counts[r.kind]++
+	}
+	for _, k := range []kind{kindEnqueue, kindClaim, kindAck, kindNack, kindExtend, kindExpire} {
+		if counts[k] == 0 {
+			t.Fatalf("workload produced no %v records: %v", k, counts)
 		}
 	}
 
@@ -56,12 +75,14 @@ func TestReplayReproducesState(t *testing.T) {
 
 func TestApplyRejectsInconsistentRecords(t *testing.T) {
 	cases := map[string][]record{
-		"claim on empty":    {{kind: kindClaim, id: "t-00000001", token: 1}},
-		"claim wrong head":  {{kind: kindEnqueue, seq: 1}, {kind: kindClaim, id: "t-00000009", token: 1}},
-		"claim stale token": {{kind: kindEnqueue, seq: 1}, {kind: kindEnqueue, seq: 2}, {kind: kindClaim, id: "t-00000001", token: 5}, {kind: kindClaim, id: "t-00000002", token: 5}},
-		"seq reuse":         {{kind: kindEnqueue, seq: 1}, {kind: kindEnqueue, seq: 1}},
-		"ack not in flight": {{kind: kindAck, id: "t-00000001", token: 1}},
-		"unknown kind":      {{kind: 99}},
+		"claim on empty":     {{kind: kindClaim, id: "t-00000001", token: 1}},
+		"claim wrong head":   {{kind: kindEnqueue, seq: 1}, {kind: kindClaim, id: "t-00000009", token: 1}},
+		"claim stale token":  {{kind: kindEnqueue, seq: 1}, {kind: kindEnqueue, seq: 2}, {kind: kindClaim, id: "t-00000001", token: 5}, {kind: kindClaim, id: "t-00000002", token: 5}},
+		"seq reuse":          {{kind: kindEnqueue, seq: 1}, {kind: kindEnqueue, seq: 1}},
+		"ack not in flight":  {{kind: kindAck, id: "t-00000001", token: 1}},
+		"extend wrong token": {{kind: kindEnqueue, seq: 1}, {kind: kindClaim, id: "t-00000001", token: 1}, {kind: kindExtend, id: "t-00000001", token: 2}},
+		"expire not leased":  {{kind: kindExpire, id: "t-00000001", token: 1}},
+		"unknown kind":       {{kind: 99}},
 	}
 	for name, recs := range cases {
 		t.Run(name, func(t *testing.T) {

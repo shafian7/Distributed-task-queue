@@ -56,20 +56,24 @@ rather than relying on random timing.
   - a torn or zero-filled tail is truncated;
   - damage followed by valid data refuses to open, rather than silently drop
     records that may already have been acknowledged.
-- **Disk queue.** `OpenDisk` replays the log to rebuild state. Tasks that were
-  claimed when the previous process died go back to the tail of the queue,
-  keeping their attempt counts. That release is itself written to the log as a
-  `recover` record, so every later replay sees the same history. A lock file
-  stops two processes from appending to the same log.
+- **Disk queue.** `OpenDisk` replays the log to rebuild state. A lock file
+  stops two processes from appending to the same log. Leases survive a
+  restart, so a worker that is still running can ack after the broker comes
+  back; abandoned leases simply expire.
 - **Compaction.** `Compact` rewrites the log as one `snapshot` record plus one
   record per live task, dropping finished work. It writes a temp file, fsyncs
   it, renames it over the log, then fsyncs the directory. A crash at any point
   leaves either the complete old log or the complete new one, and a leftover
   temp file is deleted on open. Leases stay valid across compaction.
-- **Leases and fencing.** `Claim` returns a `Lease` carrying a strictly
-  increasing token, and `Ack`/`Nack` with a stale token fail with
-  `ErrLeaseLost`. Tokens keep increasing across restarts, so a lease from
-  before a crash can never be confused with a new one.
+- **Leases, visibility timeout and fencing.** `Claim` returns a `Lease` with a
+  strictly increasing token and a deadline (default 30s,
+  `WithVisibilityTimeout`). The deadline is authoritative: at that instant the
+  lease is dead, and `Ack`/`Nack`/`Extend` fail with `ErrLeaseLost` even if
+  nobody else has claimed the task yet. Expired tasks return to the tail of
+  the queue on the next `Claim` or `Reap`, with their attempts counted.
+  `Extend` renews a live lease for long-running work. Only the queue's clock
+  decides expiry (injectable with `WithClock`), and the deadline is stored in
+  the log, so replay stays deterministic.
 
 ## Usage (current API)
 
@@ -83,8 +87,11 @@ id, _ := q.Enqueue([]byte("send-welcome-email:42")) // durable once it returns
 c, err := q.Claim() // queue.ErrEmpty when nothing is available
 if err != nil { /* ... */ }
 
+// Long task? Renew before c.Lease.Deadline:
+//   lease, err := q.Extend(c.Lease, 30*time.Second)
+
 if doWork(c.Task) == nil {
-    q.Ack(c.Lease)  // done, removed permanently
+    q.Ack(c.Lease)  // done, removed permanently; ErrLeaseLost if it expired
 } else {
     q.Nack(c.Lease) // back to the tail of the queue; Attempts keeps counting
 }
@@ -126,6 +133,10 @@ Highlights:
   - [x] Disk-backed queue, restart tests, SIGKILL durability test
   - [x] Crash-safe log compaction
 - [ ] **3. Multi-worker** with leases and visibility timeout
+  - [x] Lease deadlines, `Extend`, expiry and reaping in the core
+  - [ ] Broker HTTP API and Go client
+  - [ ] Worker loop with background lease renewal
+  - [ ] Multi-process test: kill workers, verify redelivery
 - [ ] **4. Idempotency layer**
 - [ ] **5. Dead-letter queue** with exponential backoff
 - [ ] **6. Chaos harness and invariant verifier**: kills workers by exact PID,
@@ -137,6 +148,7 @@ Highlights:
 ```
 queue/
   queue.go      public API: Queue, Task, Lease, errors
+  options.go    visibility timeout and clock options
   state.go      deterministic state machine over records
   engine.go     Queue implementation over a pluggable sink
   memory.go     in-memory backend

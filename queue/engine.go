@@ -2,6 +2,7 @@ package queue
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 )
@@ -17,16 +18,18 @@ type sink interface {
 // record, hands it to the sink, and applies it only after the sink accepts.
 // The in-memory state therefore never runs ahead of what is durable.
 type engine struct {
-	mu     sync.Mutex
-	now    func() time.Time
-	st     *state
-	sink   sink // nil for a purely in-memory queue
-	closed bool
-	broken error // set when the sink fails; the queue then refuses all work
+	mu         sync.Mutex
+	now        func() time.Time
+	visibility time.Duration
+	st         *state
+	sink       sink // nil for a purely in-memory queue
+	closed     bool
+	broken     error // set when the sink fails; the queue then refuses all work
 }
 
-func newEngine(st *state, s sink) *engine {
-	return &engine{now: time.Now, st: st, sink: s}
+func newEngine(st *state, s sink, opts ...Option) *engine {
+	c := newConfig(opts)
+	return &engine{now: c.now, visibility: c.visibility, st: st, sink: s}
 }
 
 // commit must be called with mu held.
@@ -82,17 +85,22 @@ func (e *engine) Claim() (Claimed, error) {
 	if err := e.usable(); err != nil {
 		return Claimed{}, err
 	}
+	now := e.now()
+	if _, err := e.reapLocked(now); err != nil {
+		return Claimed{}, err
+	}
 	if len(e.st.pending) == 0 {
 		return Claimed{}, ErrEmpty
 	}
 	head := e.st.pending[0]
 	token := e.st.nextToken + 1
-	if err := e.commit(record{kind: kindClaim, id: head.ID, token: token}); err != nil {
+	deadline := now.Add(e.visibility)
+	if err := e.commit(record{kind: kindClaim, id: head.ID, token: token, at: deadline.UnixNano()}); err != nil {
 		return Claimed{}, err
 	}
 	out := *head
 	out.Payload = append([]byte(nil), head.Payload...) // caller can't mutate our copy
-	return Claimed{Task: out, Lease: Lease{TaskID: head.ID, Token: token}}, nil
+	return Claimed{Task: out, Lease: Lease{TaskID: head.ID, Token: token, Deadline: deadline}}, nil
 }
 
 func (e *engine) Ack(l Lease) error  { return e.release(kindAck, l) }
@@ -104,10 +112,78 @@ func (e *engine) release(k kind, l Lease) error {
 	if err := e.usable(); err != nil {
 		return err
 	}
-	if _, err := e.st.checkLease(l); err != nil {
+	if _, err := e.liveLeaseLocked(l, e.now()); err != nil {
 		return err
 	}
 	return e.commit(record{kind: k, id: l.TaskID, token: l.Token})
+}
+
+func (e *engine) Extend(l Lease, d time.Duration) (Lease, error) {
+	if d <= 0 {
+		return Lease{}, ErrInvalidDuration
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.usable(); err != nil {
+		return Lease{}, err
+	}
+	now := e.now()
+	if _, err := e.liveLeaseLocked(l, now); err != nil {
+		return Lease{}, err
+	}
+	deadline := now.Add(d)
+	if err := e.commit(record{kind: kindExtend, id: l.TaskID, token: l.Token, at: deadline.UnixNano()}); err != nil {
+		return Lease{}, err
+	}
+	l.Deadline = deadline
+	return l, nil
+}
+
+func (e *engine) Reap() (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.usable(); err != nil {
+		return 0, err
+	}
+	return e.reapLocked(e.now())
+}
+
+// liveLeaseLocked checks that l is the current lease and has not expired. An
+// expired lease is reaped on the spot, so its task becomes claimable at once.
+// Must be called with mu held.
+func (e *engine) liveLeaseLocked(l Lease, now time.Time) (*held, error) {
+	h, err := e.st.checkLease(l)
+	if err != nil {
+		return nil, err
+	}
+	if now.UnixNano() >= h.deadline {
+		if err := e.commit(record{kind: kindExpire, id: l.TaskID, token: l.Token}); err != nil {
+			return nil, err
+		}
+		return nil, ErrLeaseLost
+	}
+	return h, nil
+}
+
+// reapLocked expires every lease whose deadline has passed, in token order so
+// the resulting pending order is deterministic. Must be called with mu held.
+//
+// This scans all in-flight tasks; fine at this scale, and a deadline heap is
+// the upgrade if the benchmark says otherwise.
+func (e *engine) reapLocked(now time.Time) (int, error) {
+	var expired []*held
+	for _, h := range e.st.inFlight {
+		if now.UnixNano() >= h.deadline {
+			expired = append(expired, h)
+		}
+	}
+	sort.Slice(expired, func(i, j int) bool { return expired[i].token < expired[j].token })
+	for i, h := range expired {
+		if err := e.commit(record{kind: kindExpire, id: h.task.ID, token: h.token}); err != nil {
+			return i, err
+		}
+	}
+	return len(expired), nil
 }
 
 func (e *engine) Stats() Stats {

@@ -7,6 +7,6 @@ type Memory struct{ *engine }
 var _ Queue = Memory{}
 
 // NewMemory returns an empty in-memory queue.
-func NewMemory() Memory {
-	return Memory{newEngine(newState(), nil)}
+func NewMemory(opts ...Option) Memory {
+	return Memory{newEngine(newState(), nil, opts...)}
 }

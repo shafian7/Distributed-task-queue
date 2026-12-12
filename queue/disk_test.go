@@ -15,9 +15,9 @@ import (
 	"time"
 )
 
-func openDisk(t *testing.T, path string) *Disk {
+func openDisk(t *testing.T, path string, opts ...Option) *Disk {
 	t.Helper()
-	d, err := OpenDisk(path)
+	d, err := OpenDisk(path, opts...)
 	if err != nil {
 		t.Fatalf("OpenDisk: %v", err)
 	}
@@ -34,19 +34,37 @@ func pendingIDs(d *Disk) []TaskID {
 	return ids
 }
 
+// liveIDs returns every task not yet done: pending or in flight.
+func liveIDs(d *Disk) map[TaskID]bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ids := map[TaskID]bool{}
+	for _, t := range d.st.pending {
+		ids[t.ID] = true
+	}
+	for id := range d.st.inFlight {
+		ids[id] = true
+	}
+	return ids
+}
+
 func TestDiskContract(t *testing.T) {
-	runContract(t, func(t *testing.T) Queue {
-		d := openDisk(t, filepath.Join(t.TempDir(), "q.log"))
+	runContract(t, func(t *testing.T, opts ...Option) Queue {
+		d := openDisk(t, filepath.Join(t.TempDir(), "q.log"), opts...)
 		t.Cleanup(func() { _ = d.Close() })
 		return d
 	})
 }
 
-// Everything acknowledged survives a restart; work a dead process held goes
-// back to the queue with its attempts counted; old leases are dead.
+// Everything acknowledged survives a restart. A lease held across the restart
+// is still honored until its deadline (a live worker may be about to ack),
+// then expires and is redelivered with its attempts counted.
 func TestDiskRestartPreservesState(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "q.log")
-	d := openDisk(t, path)
+	clk := newFakeClock()
+	opts := []Option{WithClock(clk.Now), WithVisibilityTimeout(time.Minute)}
+
+	d := openDisk(t, path, opts...)
 	for i := 1; i <= 5; i++ {
 		mustEnqueue(t, d, fmt.Sprintf("payload-%d", i))
 	}
@@ -54,54 +72,60 @@ func TestDiskRestartPreservesState(t *testing.T) {
 	if err := d.Ack(c1.Lease); err != nil {
 		t.Fatal(err)
 	}
-	c2 := mustClaim(t, d) // t2: held when the process "dies"
+	c2 := mustClaim(t, d) // t2: in flight across the restart, then acked
 	c3 := mustClaim(t, d) // t3: nacked
 	if err := d.Nack(c3.Lease); err != nil {
 		t.Fatal(err)
 	}
+	c4 := mustClaim(t, d) // t4: in flight across the restart, then abandoned
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	d = openDisk(t, path)
-	if got := d.Recovery(); got != (RecoveryInfo{Records: 10}) {
-		t.Fatalf("Recovery = %+v, want 10 records, nothing truncated", got)
+	clk.Advance(30 * time.Second)
+	d = openDisk(t, path, opts...)
+	if got := d.Recovery(); got != (RecoveryInfo{Records: 11}) {
+		t.Fatalf("Recovery = %+v, want 11 records, nothing truncated", got)
 	}
-	want := []TaskID{"t-00000004", "t-00000005", "t-00000003", "t-00000002"}
-	if got := pendingIDs(d); fmt.Sprint(got) != fmt.Sprint(want) {
+	if got, want := pendingIDs(d), []TaskID{"t-00000005", "t-00000003"}; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("pending = %v, want %v", got, want)
 	}
-	if s := d.Stats(); s != (Stats{Pending: 4, Done: 1}) {
+	if s := d.Stats(); s != (Stats{Pending: 2, InFlight: 2, Done: 1}) {
 		t.Fatalf("Stats = %+v", s)
 	}
-	if err := d.Ack(c2.Lease); !errors.Is(err, ErrLeaseLost) {
-		t.Fatalf("Ack with pre-restart lease = %v, want ErrLeaseLost", err)
-	}
-
-	c4 := mustClaim(t, d)
-	if c4.Task.ID != "t-00000004" || string(c4.Task.Payload) != "payload-4" || c4.Task.EnqueuedAt.IsZero() {
-		t.Fatalf("claimed %+v", c4.Task)
-	}
-	if c4.Lease.Token <= c3.Lease.Token {
-		t.Fatalf("token went backwards across restart: %d after %d", c4.Lease.Token, c3.Lease.Token)
+	if err := d.Ack(c2.Lease); err != nil {
+		t.Fatalf("Ack with a live lease from before the restart: %v", err)
 	}
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	// A second restart replays a log that already contains a recover record.
-	d = openDisk(t, path)
+	// t4's deadline passes while the queue is down.
+	clk.Advance(31 * time.Second)
+	d = openDisk(t, path, opts...)
 	defer d.Close()
-	want = []TaskID{"t-00000005", "t-00000003", "t-00000002", "t-00000004"}
-	if got := pendingIDs(d); fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("pending after 2nd restart = %v, want %v", got, want)
+	if err := d.Ack(c4.Lease); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Ack with expired lease = %v, want ErrLeaseLost", err)
+	}
+	if got, want := pendingIDs(d), []TaskID{"t-00000005", "t-00000003", "t-00000004"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("pending = %v, want %v", got, want)
 	}
 	attempts := map[TaskID]int{}
 	for _, tk := range d.st.pending {
 		attempts[tk.ID] = tk.Attempts
 	}
-	if attempts["t-00000002"] != 1 || attempts["t-00000003"] != 1 || attempts["t-00000004"] != 1 || attempts["t-00000005"] != 0 {
+	if attempts["t-00000003"] != 1 || attempts["t-00000004"] != 1 || attempts["t-00000005"] != 0 {
 		t.Fatalf("attempts = %v", attempts)
+	}
+	c := mustClaim(t, d)
+	if c.Task.ID != "t-00000005" || string(c.Task.Payload) != "payload-5" || c.Task.EnqueuedAt.IsZero() {
+		t.Fatalf("claimed %+v", c.Task)
+	}
+	if c.Lease.Token <= c4.Lease.Token {
+		t.Fatalf("token went backwards across restart: %d after %d", c.Lease.Token, c4.Lease.Token)
+	}
+	if s := d.Stats(); s.Done != 2 {
+		t.Fatalf("Done = %d, want 2", s.Done)
 	}
 }
 
@@ -244,10 +268,9 @@ func runKillRounds(t *testing.T, compactEvery int) {
 
 	d := openDisk(t, path)
 	defer d.Close()
-	pending := map[TaskID]bool{}
-	for _, id := range pendingIDs(d) {
-		pending[id] = true
-	}
+	// In-flight counts as present: a task the child claimed just before being
+	// killed stays leased until its deadline.
+	pending := liveIDs(d)
 	done := d.Stats().Done
 
 	for id := range acked {

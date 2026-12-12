@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 )
 
 // replayFile rebuilds a state from the log at path without locking it.
@@ -110,11 +111,13 @@ func TestCompactShrinksLog(t *testing.T) {
 	t.Logf("log %d -> %d bytes", before, after)
 }
 
-// Compaction followed by a restart: counters survive and in-flight work is
-// recovered exactly as it would be without compaction.
+// Compaction followed by a restart: counters survive, and a lease in flight
+// across both keeps its token and deadline.
 func TestCompactThenRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "q.log")
-	d := openDisk(t, path)
+	clk := newFakeClock()
+	opts := []Option{WithClock(clk.Now), WithVisibilityTimeout(time.Minute)}
+	d := openDisk(t, path, opts...)
 	for i := 0; i < 4; i++ {
 		mustEnqueue(t, d, fmt.Sprint(i))
 	}
@@ -128,17 +131,17 @@ func TestCompactThenRestart(t *testing.T) {
 	}
 	d.Close()
 
-	d = openDisk(t, path)
+	d = openDisk(t, path, opts...)
 	defer d.Close()
-	want := []TaskID{"t-00000003", "t-00000004", "t-00000002"}
-	if got := pendingIDs(d); fmt.Sprint(got) != fmt.Sprint(want) {
+	if got, want := pendingIDs(d), []TaskID{"t-00000003", "t-00000004"}; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("pending = %v, want %v", got, want)
 	}
-	if s := d.Stats(); s.Done != 1 {
-		t.Fatalf("Done = %d, want 1", s.Done)
+	if s := d.Stats(); s != (Stats{Pending: 2, InFlight: 1, Done: 1}) {
+		t.Fatalf("Stats = %+v", s)
 	}
+	clk.Advance(time.Minute) // exactly at the deadline: the lease is dead
 	if err := d.Ack(c2.Lease); !errors.Is(err, ErrLeaseLost) {
-		t.Fatalf("pre-restart lease = %v, want ErrLeaseLost", err)
+		t.Fatalf("Ack at deadline = %v, want ErrLeaseLost", err)
 	}
 	if c := mustClaim(t, d); c.Lease.Token <= c2.Lease.Token {
 		t.Fatalf("token %d not after %d", c.Lease.Token, c2.Lease.Token)

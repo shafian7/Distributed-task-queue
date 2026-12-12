@@ -1,5 +1,5 @@
-// Package queue defines the task-queue contract shared by every backend
-// (in-memory now, disk-backed and multi-worker in later phases).
+// Package queue defines the task-queue contract shared by every backend:
+// in-memory, disk-backed, and (via the broker) remote.
 //
 // The API is claim/ack rather than pop: a task is never removed when it is
 // handed out, only when the holder of a valid lease acknowledges it. That is
@@ -28,12 +28,17 @@ type Task struct {
 // Lease is proof that the caller currently owns a claimed task.
 //
 // Token is a fencing token: strictly increasing across all claims in a queue.
-// Ack/Nack with a token that is no longer current fail with ErrLeaseLost, so a
-// worker that lost its claim (double ack today; lease expiry in phase 3) cannot
-// complete or requeue work that now belongs to someone else.
+// Ack, Nack and Extend with a token that is no longer current fail with
+// ErrLeaseLost, so a worker that lost its claim cannot complete or requeue
+// work that now belongs to someone else.
+//
+// Deadline is when the lease dies, by the queue's clock. At or after it the
+// lease is lost even if nobody else has claimed the task yet: a worker must
+// finish or Extend in time.
 type Lease struct {
-	TaskID TaskID
-	Token  uint64
+	TaskID   TaskID
+	Token    uint64
+	Deadline time.Time
 }
 
 // Claimed is the result of a successful Claim.
@@ -58,6 +63,8 @@ var (
 	ErrClosed = errors.New("queue: closed")
 	// ErrPayloadTooLarge means the payload exceeds MaxPayload.
 	ErrPayloadTooLarge = errors.New("queue: payload too large")
+	// ErrInvalidDuration means a lease duration was zero or negative.
+	ErrInvalidDuration = errors.New("queue: lease duration must be positive")
 )
 
 // MaxPayload is the largest payload any backend accepts. A fixed bound lets
@@ -70,12 +77,19 @@ const MaxPayload = 16 << 20
 type Queue interface {
 	// Enqueue adds a task and returns its ID. The payload is copied.
 	Enqueue(payload []byte) (TaskID, error)
-	// Claim hands out the oldest available task under a new lease, or ErrEmpty.
+	// Claim hands out the oldest available task under a new lease lasting the
+	// queue's visibility timeout, or ErrEmpty.
 	Claim() (Claimed, error)
 	// Ack marks the leased task done and removes it permanently.
 	Ack(l Lease) error
 	// Nack releases the leased task so it can be claimed again.
 	Nack(l Lease) error
+	// Extend moves a live lease's deadline to now+d and returns the renewed
+	// lease. The token is unchanged: it is still the same claim.
+	Extend(l Lease, d time.Duration) (Lease, error)
+	// Reap returns every task whose lease has expired to the queue and reports
+	// how many. Claim reaps on its own; Reap is for periodic housekeeping.
+	Reap() (int, error)
 	// Stats returns a snapshot of queue counters.
 	Stats() Stats
 	// Close releases resources. Later calls return ErrClosed.
