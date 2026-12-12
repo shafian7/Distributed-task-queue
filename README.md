@@ -4,9 +4,10 @@ A distributed task queue in Go that aims for **effectively-once execution under
 worker failure**, and proves it with a chaos test that kills workers at the worst
 possible moments.
 
-> **Status: work in progress.** Phases 1 and 2 are done: a single-process queue
-> that persists to disk and survives crashes (see [Roadmap](#roadmap)). Features
-> listed under later phases are planned, not built.
+> **Status: work in progress.** Phases 1–3 are done: a broker that persists
+> to disk and survives crashes, and worker processes that can be killed at any
+> time without losing tasks (see [Roadmap](#roadmap)). Duplicate side effects
+> are still possible; phase 4 removes them. Later phases are planned, not built.
 
 ## Why "effectively-once"
 
@@ -171,6 +172,13 @@ Highlights:
   compaction.
 - **Compaction test** (`queue/compact_test.go`): after 3,000 random operations,
   replaying the compacted log must rebuild a state identical to the live one.
+- **Multi-process test** (`e2e/`): builds the real binaries, runs a broker and
+  4 workers on 300 tasks, and SIGKILLs a random worker 6 times (by exact PID,
+  from a registry of processes the test started), replacing each one. Every
+  task must complete, killed workers' tasks must be redelivered, and any task
+  whose side effect happened twice must have an effect from a killed worker.
+  Typical run: 12 tasks redelivered; a duplicate effect in roughly 1 run in 4.
+  Those duplicates are window W2 caught live, and phase 4 eliminates them.
 
 ## Roadmap
 
@@ -180,11 +188,11 @@ Highlights:
   - [x] CRC-framed write-ahead log with torn-tail recovery
   - [x] Disk-backed queue, restart tests, SIGKILL durability test
   - [x] Crash-safe log compaction
-- [ ] **3. Multi-worker** with leases and visibility timeout
+- [x] **3. Multi-worker** with leases and visibility timeout
   - [x] Lease deadlines, `Extend`, expiry and reaping in the core
   - [x] Broker HTTP API and Go client
   - [x] Worker loop with background lease renewal
-  - [ ] Multi-process test: kill workers, verify redelivery
+  - [x] Multi-process test: kill workers, verify redelivery
 - [ ] **4. Idempotency layer**
 - [ ] **5. Dead-letter queue** with exponential backoff
 - [ ] **6. Chaos harness and invariant verifier**: kills workers by exact PID,
@@ -196,6 +204,7 @@ Highlights:
 ```
 cmd/broker/     the broker program: HTTP server, reaper, compaction
 cmd/worker/     the worker program with a demo handler that records side effects
+e2e/            multi-process tests that run the real binaries
 worker/         claim/handle/ack loop with background lease renewal
 broker/
   protocol.go   wire types and error codes
