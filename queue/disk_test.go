@@ -1,0 +1,263 @@
+package queue
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func openDisk(t *testing.T, path string) *Disk {
+	t.Helper()
+	d, err := OpenDisk(path)
+	if err != nil {
+		t.Fatalf("OpenDisk: %v", err)
+	}
+	return d
+}
+
+func pendingIDs(d *Disk) []TaskID {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ids := make([]TaskID, len(d.st.pending))
+	for i, t := range d.st.pending {
+		ids[i] = t.ID
+	}
+	return ids
+}
+
+func TestDiskContract(t *testing.T) {
+	runContract(t, func(t *testing.T) Queue {
+		d := openDisk(t, filepath.Join(t.TempDir(), "q.log"))
+		t.Cleanup(func() { _ = d.Close() })
+		return d
+	})
+}
+
+// Everything acknowledged survives a restart; work a dead process held goes
+// back to the queue with its attempts counted; old leases are dead.
+func TestDiskRestartPreservesState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.log")
+	d := openDisk(t, path)
+	for i := 1; i <= 5; i++ {
+		mustEnqueue(t, d, fmt.Sprintf("payload-%d", i))
+	}
+	c1 := mustClaim(t, d) // t1: acked
+	if err := d.Ack(c1.Lease); err != nil {
+		t.Fatal(err)
+	}
+	c2 := mustClaim(t, d) // t2: held when the process "dies"
+	c3 := mustClaim(t, d) // t3: nacked
+	if err := d.Nack(c3.Lease); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	d = openDisk(t, path)
+	if got := d.Recovery(); got != (RecoveryInfo{Records: 10}) {
+		t.Fatalf("Recovery = %+v, want 10 records, nothing truncated", got)
+	}
+	want := []TaskID{"t-00000004", "t-00000005", "t-00000003", "t-00000002"}
+	if got := pendingIDs(d); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("pending = %v, want %v", got, want)
+	}
+	if s := d.Stats(); s != (Stats{Pending: 4, Done: 1}) {
+		t.Fatalf("Stats = %+v", s)
+	}
+	if err := d.Ack(c2.Lease); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Ack with pre-restart lease = %v, want ErrLeaseLost", err)
+	}
+
+	c4 := mustClaim(t, d)
+	if c4.Task.ID != "t-00000004" || string(c4.Task.Payload) != "payload-4" || c4.Task.EnqueuedAt.IsZero() {
+		t.Fatalf("claimed %+v", c4.Task)
+	}
+	if c4.Lease.Token <= c3.Lease.Token {
+		t.Fatalf("token went backwards across restart: %d after %d", c4.Lease.Token, c3.Lease.Token)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A second restart replays a log that already contains a recover record.
+	d = openDisk(t, path)
+	defer d.Close()
+	want = []TaskID{"t-00000005", "t-00000003", "t-00000002", "t-00000004"}
+	if got := pendingIDs(d); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("pending after 2nd restart = %v, want %v", got, want)
+	}
+	attempts := map[TaskID]int{}
+	for _, tk := range d.st.pending {
+		attempts[tk.ID] = tk.Attempts
+	}
+	if attempts["t-00000002"] != 1 || attempts["t-00000003"] != 1 || attempts["t-00000004"] != 1 || attempts["t-00000005"] != 0 {
+		t.Fatalf("attempts = %v", attempts)
+	}
+}
+
+func TestDiskSecondOpenIsLocked(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.log")
+	d := openDisk(t, path)
+	if _, err := OpenDisk(path); !errors.Is(err, ErrLocked) {
+		t.Fatalf("second OpenDisk = %v, want ErrLocked", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	openDisk(t, path).Close()
+}
+
+// A failed open must release the lock, or the queue could never be reopened
+// after an operator repairs the log.
+func TestDiskCorruptLogRefusesAndReleasesLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.log")
+	ends := writeLog(t, path, sampleRecords())
+	data, _ := os.ReadFile(path)
+	data[ends[0]+frameHeaderSize] ^= 0xFF // damage record 2; records 3..6 follow
+	os.WriteFile(path, data, 0o644)
+
+	for i := 0; i < 2; i++ {
+		if _, err := OpenDisk(path); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("OpenDisk attempt %d = %v, want ErrCorrupt", i+1, err)
+		}
+	}
+}
+
+// TestHelperChildWorkload is not a real test: TestSIGKILLDurability runs the
+// test binary again with DTQ_CHILD_LOG set, and this becomes the child. It
+// prints each operation only after the call has returned success.
+func TestHelperChildWorkload(t *testing.T) {
+	path := os.Getenv("DTQ_CHILD_LOG")
+	if path == "" {
+		t.Skip("helper process for TestSIGKILLDurability")
+	}
+	q, err := OpenDisk(path)
+	if err != nil {
+		fmt.Println("ERR", err)
+		os.Exit(2)
+	}
+	deadline := time.Now().Add(60 * time.Second) // never outlive a dead parent for long
+	for i := 0; time.Now().Before(deadline); i++ {
+		id, err := q.Enqueue([]byte(fmt.Sprint(i)))
+		if err != nil {
+			fmt.Println("ERR", err)
+			os.Exit(2)
+		}
+		fmt.Println("E", id)
+		if i%3 == 2 {
+			if c, err := q.Claim(); err == nil && q.Ack(c.Lease) == nil {
+				fmt.Println("A", c.Task.ID)
+			}
+		}
+	}
+	os.Exit(3) // the parent should have killed us long ago
+}
+
+// Kill a writer process with SIGKILL at a random moment, three times over the
+// same log. Every enqueue and ack the child reported must survive.
+//
+// The child may also have completed one operation it never got to report
+// (killed between the fsync and the print), so each round allows exactly one
+// unreported enqueue and one unreported ack, and no more.
+func TestSIGKILLDurability(t *testing.T) {
+	if os.Getenv("DTQ_CHILD_LOG") != "" {
+		t.Skip("running as child")
+	}
+	const rounds = 3
+	path := filepath.Join(t.TempDir(), "q.log")
+	seed := time.Now().UnixNano()
+	rng := rand.New(rand.NewSource(seed))
+	t.Logf("seed %d", seed)
+
+	enqueued := map[TaskID]bool{}
+	acked := map[TaskID]bool{}
+	for round := 1; round <= rounds; round++ {
+		killAt := 50 + rng.Intn(250)
+		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperChildWorkload$", "-test.count=1")
+		cmd.Env = append(os.Environ(), "DTQ_CHILD_LOG="+path)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Read until EOF even after the kill: lines already written by the
+		// child describe operations that really completed.
+		sc := bufio.NewScanner(out)
+		var seen int
+		var childErr string
+		for sc.Scan() {
+			kind, id, _ := strings.Cut(sc.Text(), " ")
+			switch kind {
+			case "E":
+				enqueued[TaskID(id)] = true
+				if seen++; seen == killAt {
+					// SIGKILL to the exact PID we spawned, never a name match.
+					if err := cmd.Process.Kill(); err != nil {
+						t.Fatalf("kill pid %d: %v", cmd.Process.Pid, err)
+					}
+				}
+			case "A":
+				acked[TaskID(id)] = true
+			case "ERR":
+				childErr = sc.Text()
+			}
+		}
+		_ = cmd.Wait()
+		ws, _ := cmd.ProcessState.Sys().(syscall.WaitStatus)
+		if !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
+			t.Fatalf("round %d: child was not SIGKILLed (state %v) %s\nstderr:\n%s", round, cmd.ProcessState, childErr, stderr.String())
+		}
+		t.Logf("round %d: killed pid %d after %d enqueues", round, cmd.Process.Pid, seen)
+	}
+
+	d := openDisk(t, path)
+	defer d.Close()
+	pending := map[TaskID]bool{}
+	for _, id := range pendingIDs(d) {
+		pending[id] = true
+	}
+	done := d.Stats().Done
+
+	for id := range acked {
+		if pending[id] {
+			t.Errorf("%s was acked but came back as pending", id)
+		}
+	}
+	if done < len(acked) || done > len(acked)+rounds {
+		t.Errorf("done = %d, reported acks = %d (allowed up to %d unreported)", done, len(acked), rounds)
+	}
+	unreportedAcks := done - len(acked)
+	var missing []TaskID
+	for id := range enqueued {
+		if !acked[id] && !pending[id] {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) > unreportedAcks {
+		t.Errorf("reported enqueues lost: %v (only %d could be unreported acks)", missing, unreportedAcks)
+	}
+	var extra int
+	for id := range pending {
+		if !enqueued[id] {
+			extra++
+		}
+	}
+	if extra > rounds {
+		t.Errorf("%d unreported tasks in the queue, at most %d allowed", extra, rounds)
+	}
+	t.Logf("recovered: %d pending, %d done; reported %d enqueues, %d acks", len(pending), done, len(enqueued), len(acked))
+}

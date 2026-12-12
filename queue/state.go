@@ -2,11 +2,12 @@ package queue
 
 import (
 	"fmt"
+	"sort"
 	"time"
 )
 
-// kind identifies a state transition. Values become part of the on-disk
-// format in phase 2: never renumber, only append.
+// kind identifies a state transition. Values are part of the on-disk format:
+// never renumber, only append.
 type kind uint8
 
 const (
@@ -14,6 +15,7 @@ const (
 	kindClaim   kind = 2 // head of pending -> in-flight under token
 	kindAck     kind = 3 // in-flight -> done
 	kindNack    kind = 4 // in-flight -> tail of pending
+	kindRecover kind = 5 // every in-flight task -> tail of pending, in token order
 )
 
 // record is one state transition. Every mutation of a queue is expressed as a
@@ -108,6 +110,20 @@ func (s *state) apply(r record) error {
 		}
 		delete(s.inFlight, r.id)
 		s.pending = append(s.pending, h.task)
+
+	case kindRecover:
+		// The previous owner of every lease is gone. Requeue in token order (a
+		// map has no order) so every replay rebuilds the same pending queue.
+		// Attempts are kept: the dead process's claims still count.
+		hs := make([]*held, 0, len(s.inFlight))
+		for _, h := range s.inFlight {
+			hs = append(hs, h)
+		}
+		sort.Slice(hs, func(i, j int) bool { return hs[i].token < hs[j].token })
+		for _, h := range hs {
+			s.pending = append(s.pending, h.task)
+		}
+		clear(s.inFlight)
 
 	default:
 		return fmt.Errorf("unknown record kind %d", r.kind)

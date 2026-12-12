@@ -55,16 +55,24 @@ rather than relying on random timing.
   - a torn or zero-filled tail is truncated;
   - damage followed by valid data refuses to open, rather than silently drop
     records that may already have been acknowledged.
+- **Disk queue.** `OpenDisk` replays the log to rebuild state. Tasks that were
+  claimed when the previous process died go back to the tail of the queue,
+  keeping their attempt counts. That release is itself written to the log as a
+  `recover` record, so every later replay sees the same history. A lock file
+  stops two processes from appending to the same log.
 - **Leases and fencing.** `Claim` returns a `Lease` carrying a strictly
   increasing token, and `Ack`/`Nack` with a stale token fail with
-  `ErrLeaseLost`.
+  `ErrLeaseLost`. Tokens keep increasing across restarts, so a lease from
+  before a crash can never be confused with a new one.
 
 ## Usage (current API)
 
 ```go
-q := queue.NewMemory()
+q, err := queue.OpenDisk("data/queue.log") // or queue.NewMemory() for tests
+if err != nil { /* ErrLocked, ErrCorrupt, ... */ }
+defer q.Close()
 
-id, _ := q.Enqueue([]byte("send-welcome-email:42"))
+id, _ := q.Enqueue([]byte("send-welcome-email:42")) // durable once it returns
 
 c, err := q.Claim() // queue.ErrEmpty when nothing is available
 if err != nil { /* ... */ }
@@ -93,6 +101,11 @@ Highlights:
   must rebuild identical state.
 - **Torn-write test** (`queue/wal_test.go`): the log is cut at **every byte
   offset**, and each cut must recover exactly the complete records before it.
+- **SIGKILL test** (`queue/disk_test.go`): a child process enqueues and acks
+  as fast as it can and is SIGKILLed (by its exact PID) at a random moment,
+  three times over the same log. Every operation it reported must survive.
+  This covers process death. Power loss also depends on fsync reaching the
+  disk, which a test inside a container can't simulate.
 
 ## Roadmap
 
@@ -100,7 +113,7 @@ Highlights:
 - [ ] **2. Disk persistence**: survives restart
   - [x] Replayable state machine
   - [x] CRC-framed write-ahead log with torn-tail recovery
-  - [ ] Disk-backed queue, restart tests, SIGKILL durability test
+  - [x] Disk-backed queue, restart tests, SIGKILL durability test
   - [ ] Log compaction
 - [ ] **3. Multi-worker** with leases and visibility timeout
 - [ ] **4. Idempotency layer**
@@ -117,6 +130,8 @@ queue/
   state.go      deterministic state machine over records
   engine.go     Queue implementation over a pluggable sink
   memory.go     in-memory backend
+  disk.go       disk backend: replay, recovery of in-flight work
+  lock_unix.go  lock file so only one process opens a log
   wal.go        checksummed write-ahead log and recovery
   worker.go     ProcessOne helper
 scripts/
