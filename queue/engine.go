@@ -186,10 +186,13 @@ func (e *engine) reapLocked(now time.Time) (int, error) {
 	return len(expired), nil
 }
 
-func (e *engine) Stats() Stats {
+func (e *engine) Stats() (Stats, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return Stats{Pending: len(e.st.pending), InFlight: len(e.st.inFlight), Done: e.st.done}
+	if e.closed {
+		return Stats{}, ErrClosed
+	}
+	return Stats{Pending: len(e.st.pending), InFlight: len(e.st.inFlight), Done: e.st.done}, nil
 }
 
 func (e *engine) Close() error {

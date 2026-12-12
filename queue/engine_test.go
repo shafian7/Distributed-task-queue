@@ -30,13 +30,13 @@ func TestEngineFailsStopOnSinkError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := e.Stats()
+	before := mustStats(t, e)
 
 	if err := e.Ack(c.Lease); !errors.Is(err, errDisk) {
 		t.Fatalf("Ack = %v, want errDisk", err)
 	}
-	if e.Stats() != before {
-		t.Fatalf("failed record was applied: %+v -> %+v", before, e.Stats())
+	if mustStats(t, e) != before {
+		t.Fatalf("failed record was applied: %+v -> %+v", before, mustStats(t, e))
 	}
 	if _, err := e.Claim(); !errors.Is(err, errDisk) {
 		t.Fatalf("Claim after failure = %v, want errDisk", err)

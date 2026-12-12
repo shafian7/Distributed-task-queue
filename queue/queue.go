@@ -91,7 +91,7 @@ type Queue interface {
 	// how many. Claim reaps on its own; Reap is for periodic housekeeping.
 	Reap() (int, error)
 	// Stats returns a snapshot of queue counters.
-	Stats() Stats
+	Stats() (Stats, error)
 	// Close releases resources. Later calls return ErrClosed.
 	Close() error
 }

@@ -42,6 +42,19 @@ enqueue ──► [W0] ──► claim/lease ──► [W1] ──► side effec
 W2 is the hard window, so the chaos harness injects crashes exactly there
 rather than relying on random timing.
 
+## Architecture
+
+```
+worker ─┐
+worker ─┼── HTTP ──► broker ──► write-ahead log
+worker ─┘            (only writer; owns leases and the clock)
+```
+
+One broker process owns the store. Workers are HTTP clients: they claim a
+task, do the work, then ack or nack it. If a worker dies, its lease expires
+and the broker hands the task to someone else. Because only the broker's
+clock decides expiry, workers' clocks can be wrong without breaking anything.
+
 ## Design
 
 - **State machine.** Every change is a `record` (enqueue, claim, ack, nack)
@@ -65,6 +78,13 @@ rather than relying on random timing.
   it, renames it over the log, then fsyncs the directory. A crash at any point
   leaves either the complete old log or the complete new one, and a leftover
   temp file is deleted on open. Leases stay valid across compaction.
+- **Broker.** `broker.NewServer` serves any `queue.Queue` over HTTP/JSON;
+  `broker.Client` implements `queue.Queue` against it, mapping wire error codes
+  back to the queue's errors so `errors.Is` works remotely. The client never
+  retries on its own: a request lost in transit may or may not have been
+  applied, and only the caller can decide what to do (phase 4 handles this).
+  `cmd/broker` adds a background reaper, size-gated periodic compaction, and
+  clean shutdown on SIGTERM.
 - **Leases, visibility timeout and fencing.** `Claim` returns a `Lease` with a
   strictly increasing token and a deadline (default 30s,
   `WithVisibilityTimeout`). The deadline is authoritative: at that instant the
@@ -77,8 +97,19 @@ rather than relying on random timing.
 
 ## Usage (current API)
 
+Run a broker (writes its log under `data/`):
+
+```sh
+go run ./cmd/broker -addr :8080 -data data/queue.log -visibility 30s
+```
+
+Then from any process:
+
 ```go
-q, err := queue.OpenDisk("data/queue.log") // or queue.NewMemory() for tests
+q := broker.NewClient("http://localhost:8080", nil)
+// In-process alternatives with the same interface:
+//   q, err := queue.OpenDisk("data/queue.log")
+//   q := queue.NewMemory()
 if err != nil { /* ErrLocked, ErrCorrupt, ... */ }
 defer q.Close()
 
@@ -108,8 +139,10 @@ You don't need Go installed: tests run in a `golang:1.25` container.
 
 Highlights:
 
-- **Contract suite** (`queue/contract_test.go`): every backend must pass it,
-  including a 16-goroutine claim race that checks no task is handed out twice.
+- **Contract suite** (`queue/queuetest`): 22 behaviors every backend must
+  have, including a 16-goroutine claim race and the lease-expiry rules. It runs
+  against the memory queue, the disk queue, and the HTTP client in front of
+  each (44 runs through a real HTTP server).
 - **Replay test** (`queue/state_test.go`): 5,000 random operations, replayed,
   must rebuild identical state.
 - **Torn-write test** (`queue/wal_test.go`): the log is cut at **every byte
@@ -134,7 +167,7 @@ Highlights:
   - [x] Crash-safe log compaction
 - [ ] **3. Multi-worker** with leases and visibility timeout
   - [x] Lease deadlines, `Extend`, expiry and reaping in the core
-  - [ ] Broker HTTP API and Go client
+  - [x] Broker HTTP API and Go client
   - [ ] Worker loop with background lease renewal
   - [ ] Multi-process test: kill workers, verify redelivery
 - [ ] **4. Idempotency layer**
@@ -146,6 +179,11 @@ Highlights:
 ## Layout
 
 ```
+cmd/broker/     the broker program: HTTP server, reaper, compaction
+broker/
+  protocol.go   wire types and error codes
+  server.go     HTTP handler over any queue.Queue
+  client.go     queue.Queue implemented against a broker
 queue/
   queue.go      public API: Queue, Task, Lease, errors
   options.go    visibility timeout and clock options
@@ -156,6 +194,7 @@ queue/
   lock_unix.go  lock file so only one process opens a log
   wal.go        checksummed write-ahead log and recovery
   worker.go     ProcessOne helper
+  queuetest/    the contract suite, importable by any backend
 scripts/
   test.sh       containerized test runner
 ```

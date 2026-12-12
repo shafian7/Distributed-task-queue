@@ -48,14 +48,6 @@ func liveIDs(d *Disk) map[TaskID]bool {
 	return ids
 }
 
-func TestDiskContract(t *testing.T) {
-	runContract(t, func(t *testing.T, opts ...Option) Queue {
-		d := openDisk(t, filepath.Join(t.TempDir(), "q.log"), opts...)
-		t.Cleanup(func() { _ = d.Close() })
-		return d
-	})
-}
-
 // Everything acknowledged survives a restart. A lease held across the restart
 // is still honored until its deadline (a live worker may be about to ack),
 // then expires and is redelivered with its attempts counted.
@@ -90,7 +82,7 @@ func TestDiskRestartPreservesState(t *testing.T) {
 	if got, want := pendingIDs(d), []TaskID{"t-00000005", "t-00000003"}; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("pending = %v, want %v", got, want)
 	}
-	if s := d.Stats(); s != (Stats{Pending: 2, InFlight: 2, Done: 1}) {
+	if s := mustStats(t, d); s != (Stats{Pending: 2, InFlight: 2, Done: 1}) {
 		t.Fatalf("Stats = %+v", s)
 	}
 	if err := d.Ack(c2.Lease); err != nil {
@@ -124,7 +116,7 @@ func TestDiskRestartPreservesState(t *testing.T) {
 	if c.Lease.Token <= c4.Lease.Token {
 		t.Fatalf("token went backwards across restart: %d after %d", c.Lease.Token, c4.Lease.Token)
 	}
-	if s := d.Stats(); s.Done != 2 {
+	if s := mustStats(t, d); s.Done != 2 {
 		t.Fatalf("Done = %d, want 2", s.Done)
 	}
 }
@@ -271,7 +263,7 @@ func runKillRounds(t *testing.T, compactEvery int) {
 	// In-flight counts as present: a task the child claimed just before being
 	// killed stays leased until its deadline.
 	pending := liveIDs(d)
-	done := d.Stats().Done
+	done := mustStats(t, d).Done
 
 	for id := range acked {
 		if pending[id] {

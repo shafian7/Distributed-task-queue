@@ -58,8 +58,8 @@ func TestCompactPreservesStateExactly(t *testing.T) {
 	d := openDisk(t, path)
 	defer d.Close()
 	held := randomWorkload(t, d, rand.New(rand.NewSource(7)), 3000)
-	if len(held) == 0 || d.Stats().Pending == 0 || d.Stats().Done == 0 {
-		t.Fatalf("workload too trivial: %+v, %d held", d.Stats(), len(held))
+	if len(held) == 0 || mustStats(t, d).Pending == 0 || mustStats(t, d).Done == 0 {
+		t.Fatalf("workload too trivial: %+v, %d held", mustStats(t, d), len(held))
 	}
 
 	if err := d.Compact(); err != nil {
@@ -136,7 +136,7 @@ func TestCompactThenRestart(t *testing.T) {
 	if got, want := pendingIDs(d), []TaskID{"t-00000003", "t-00000004"}; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("pending = %v, want %v", got, want)
 	}
-	if s := d.Stats(); s != (Stats{Pending: 2, InFlight: 1, Done: 1}) {
+	if s := mustStats(t, d); s != (Stats{Pending: 2, InFlight: 1, Done: 1}) {
 		t.Fatalf("Stats = %+v", s)
 	}
 	clk.Advance(time.Minute) // exactly at the deadline: the lease is dead
@@ -164,7 +164,7 @@ func TestStaleCompactionFileIsDiscarded(t *testing.T) {
 
 	d = openDisk(t, path)
 	defer d.Close()
-	if s := d.Stats(); s.Pending != 1 {
+	if s := mustStats(t, d); s.Pending != 1 {
 		t.Fatalf("Stats = %+v, want the original task", s)
 	}
 	if _, err := os.Stat(path + compactSuffix); !errors.Is(err, os.ErrNotExist) {
