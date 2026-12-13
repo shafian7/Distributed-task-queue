@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+
+	"dtq/internal/wal"
 )
 
 // ErrLocked means another open queue (in this or another process) holds the
 // log. Two writers appending to one log would interleave and corrupt it.
-var ErrLocked = errors.New("queue: log is locked by another opener")
+var ErrLocked = wal.ErrLocked
 
 // Disk is a Queue persisted in a write-ahead log. Every operation is fsynced
 // before it returns, so anything a caller saw succeed survives a crash.
@@ -20,7 +22,7 @@ var ErrLocked = errors.New("queue: log is locked by another opener")
 // expires and is redelivered like any other lost lease.
 type Disk struct {
 	*engine
-	wal      *wal
+	log      *logSink
 	lock     *os.File
 	recovery RecoveryInfo
 }
@@ -30,21 +32,18 @@ var _ Queue = (*Disk)(nil)
 // OpenDisk opens or creates the queue log at path. A torn tail left by a
 // crash is truncated; any other damage fails with ErrCorrupt.
 func OpenDisk(path string, opts ...Option) (*Disk, error) {
-	lock, err := lockFile(path + ".lock")
+	lock, err := wal.Lock(path + ".lock")
 	if err != nil {
 		return nil, err
 	}
-	if err := removeStaleCompaction(path); err != nil {
-		unlockFile(lock)
-		return nil, fmt.Errorf("open %s: %w", path, err)
-	}
 	st := newState()
-	w, info, err := openWAL(path, st.apply)
+	l, info, err := openLog(path, st)
 	if err != nil {
-		unlockFile(lock)
+		lock.Close()
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
-	return &Disk{engine: newEngine(st, w, opts...), wal: w, lock: lock, recovery: info}, nil
+	s := &logSink{log: l}
+	return &Disk{engine: newEngine(st, s, opts...), log: s, lock: lock, recovery: info}, nil
 }
 
 // Compact rewrites the log to hold only live state: one snapshot record plus
@@ -57,7 +56,7 @@ func (d *Disk) Compact() error {
 	if err := d.usable(); err != nil {
 		return err
 	}
-	fatal, err := d.wal.replaceWith(d.st.snapshot())
+	fatal, err := d.log.replaceWith(d.st.snapshot())
 	if fatal {
 		d.broken = fmt.Errorf("queue: compaction could not be made durable, reopen required: %w", err)
 		return d.broken
@@ -69,7 +68,7 @@ func (d *Disk) Compact() error {
 func (d *Disk) LogSize() int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.wal.fileSize()
+	return d.log.log.Size()
 }
 
 // Recovery reports what opening the log found.
@@ -82,7 +81,7 @@ func (d *Disk) Close() error {
 	if errors.Is(err, ErrClosed) {
 		return err
 	}
-	if uerr := unlockFile(d.lock); err == nil {
+	if uerr := d.lock.Close(); err == nil {
 		err = uerr
 	}
 	return err

@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"dtq/internal/wal"
 )
 
 func openDisk(t *testing.T, path string, opts ...Option) *Disk {
@@ -139,7 +141,7 @@ func TestDiskCorruptLogRefusesAndReleasesLock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "q.log")
 	ends := writeLog(t, path, sampleRecords())
 	data, _ := os.ReadFile(path)
-	data[ends[0]+frameHeaderSize] ^= 0xFF // damage record 2; records 3..6 follow
+	data[ends[0]+wal.HeaderSize] ^= 0xFF // damage record 2; records 3..6 follow
 	os.WriteFile(path, data, 0o644)
 
 	for i := 0; i < 2; i++ {
@@ -252,7 +254,7 @@ func runKillRounds(t *testing.T, compactEvery int) {
 			t.Fatalf("round %d: child was not SIGKILLed (state %v) %s\nstderr:\n%s", round, cmd.ProcessState, childErr, stderr.String())
 		}
 		midCompaction := ""
-		if _, err := os.Stat(path + compactSuffix); err == nil {
+		if _, err := os.Stat(path + ".compact"); err == nil {
 			midCompaction = " (mid-compaction: temp file left behind)"
 		}
 		t.Logf("round %d: killed pid %d after %d enqueues%s", round, cmd.Process.Pid, seen, midCompaction)

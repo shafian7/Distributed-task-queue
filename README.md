@@ -64,7 +64,8 @@ clock decides expiry, workers' clocks can be wrong without breaking anything.
 - **Engine.** `queue/engine.go` turns API calls into records and hands each one
   to a sink. A record is applied **only after the sink accepts it**, so memory
   never runs ahead of disk. On any storage error the queue fails stop.
-- **Write-ahead log.** `queue/wal.go` stores frames as
+- **Write-ahead log.** `internal/wal` is a generic crash-safe log of opaque
+  records, shared by the queue and (from phase 4) the effects sink. It stores frames as
   `[length u32][crc32c u32][body]`, where the CRC also covers the length. Each
   append is fsynced before it returns. On open:
   - a torn or zero-filled tail is truncated;
@@ -161,7 +162,7 @@ Highlights:
   each (44 runs through a real HTTP server).
 - **Replay test** (`queue/state_test.go`): 5,000 random operations, replayed,
   must rebuild identical state.
-- **Torn-write test** (`queue/wal_test.go`): the log is cut at **every byte
+- **Torn-write test** (`internal/wal/wal_test.go`): the log is cut at **every byte
   offset**, and each cut must recover exactly the complete records before it.
 - **SIGKILL test** (`queue/disk_test.go`): a child process enqueues and acks
   as fast as it can and is SIGKILLed (by its exact PID) at a random moment,
@@ -205,6 +206,7 @@ Highlights:
 cmd/broker/     the broker program: HTTP server, reaper, compaction
 cmd/worker/     the worker program with a demo handler that records side effects
 e2e/            multi-process tests that run the real binaries
+internal/wal/   checksummed write-ahead log, torn-tail recovery, lock file
 worker/         claim/handle/ack loop with background lease renewal
 broker/
   protocol.go   wire types and error codes
@@ -216,9 +218,8 @@ queue/
   state.go      deterministic state machine over records
   engine.go     Queue implementation over a pluggable sink
   memory.go     in-memory backend
-  disk.go       disk backend: replay, recovery of in-flight work
-  lock_unix.go  lock file so only one process opens a log
-  wal.go        checksummed write-ahead log and recovery
+  disk.go       disk backend: replay, compaction
+  codec.go      queue record encoding inside the write-ahead log
   worker.go     ProcessOne helper
   queuetest/    the contract suite, importable by any backend
 scripts/

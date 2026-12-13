@@ -15,11 +15,11 @@ import (
 func replayFile(t *testing.T, path string) *state {
 	t.Helper()
 	st := newState()
-	w, _, err := openWAL(path, st.apply)
+	l, _, err := openLog(path, st)
 	if err != nil {
 		t.Fatalf("replay %s: %v", path, err)
 	}
-	w.close()
+	l.Close()
 	return st
 }
 
@@ -158,7 +158,7 @@ func TestStaleCompactionFileIsDiscarded(t *testing.T) {
 	d := openDisk(t, path)
 	mustEnqueue(t, d, "keep me")
 	d.Close()
-	if err := os.WriteFile(path+compactSuffix, []byte("DTQLOG1\npartial garbage"), 0o644); err != nil {
+	if err := os.WriteFile(path+".compact", []byte("DTQLOG1\npartial garbage"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -167,7 +167,7 @@ func TestStaleCompactionFileIsDiscarded(t *testing.T) {
 	if s := mustStats(t, d); s.Pending != 1 {
 		t.Fatalf("Stats = %+v, want the original task", s)
 	}
-	if _, err := os.Stat(path + compactSuffix); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(path + ".compact"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stale compaction file still present: %v", err)
 	}
 }
