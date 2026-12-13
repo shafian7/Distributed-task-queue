@@ -73,15 +73,7 @@ func (c *Client) Claim() (queue.Claimed, error) {
 	if status == http.StatusNoContent {
 		return queue.Claimed{}, queue.ErrEmpty
 	}
-	return queue.Claimed{
-		Task: queue.Task{
-			ID:         resp.Task.ID,
-			Payload:    resp.Task.Payload,
-			Attempts:   resp.Task.Attempts,
-			EnqueuedAt: resp.Task.EnqueuedAt,
-		},
-		Lease: resp.Lease.lease(),
-	}, nil
+	return queue.Claimed{Task: resp.Task.task(), Lease: resp.Lease.lease()}, nil
 }
 
 func (c *Client) Ack(l queue.Lease) error {
@@ -120,7 +112,31 @@ func (c *Client) Stats() (queue.Stats, error) {
 	if _, err := c.do(http.MethodGet, "/v1/stats", nil, &resp); err != nil {
 		return queue.Stats{}, err
 	}
-	return queue.Stats{Pending: resp.Pending, InFlight: resp.InFlight, Done: resp.Done}, nil
+	return queue.Stats{
+		Pending: resp.Pending, Delayed: resp.Delayed, InFlight: resp.InFlight, Done: resp.Done, Dead: resp.Dead,
+	}, nil
+}
+
+func (c *Client) Dead() ([]queue.DeadTask, error) {
+	var resp deadResponse
+	if _, err := c.do(http.MethodGet, "/v1/dead", nil, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]queue.DeadTask, len(resp.Dead))
+	for i, d := range resp.Dead {
+		out[i] = queue.DeadTask{Task: d.Task.task(), DiedAt: d.DiedAt, Reason: reasonFromWire(d.Reason)}
+	}
+	return out, nil
+}
+
+func (c *Client) Requeue(id queue.TaskID) error {
+	_, err := c.do(http.MethodPost, "/v1/dead/requeue", idRequest{ID: id}, nil)
+	return err
+}
+
+func (c *Client) DeleteDead(id queue.TaskID) error {
+	_, err := c.do(http.MethodPost, "/v1/dead/delete", idRequest{ID: id}, nil)
+	return err
 }
 
 // Close stops this client; the broker and its queue keep running.

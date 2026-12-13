@@ -258,5 +258,75 @@ func sameState(a, b *state) bool {
 	if len(cb.pending) == 0 {
 		cb.pending = nil
 	}
+	if len(ca.delayed) == 0 {
+		ca.delayed = nil
+	}
+	if len(cb.delayed) == 0 {
+		cb.delayed = nil
+	}
 	return reflect.DeepEqual(&ca, &cb)
+}
+
+// Delayed and dead-lettered tasks survive compaction and restart exactly:
+// ready times, attempts, reasons and times of death included.
+func TestCompactKeepsDelayedAndDeadTasks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.log")
+	clk := newFakeClock()
+	opts := []Option{WithClock(clk.Now), WithVisibilityTimeout(2 * time.Second),
+		WithRetryPolicy(RetryPolicy{MaxAttempts: 3, BaseDelay: time.Second, MaxDelay: 8 * time.Second, Jitter: 0.3})}
+	d := openDisk(t, path, opts...)
+	rng := rand.New(rand.NewSource(11))
+	var leases []Lease
+	for i := 0; i < 3000; i++ {
+		switch op := rng.Intn(10); {
+		case op < 3:
+			mustEnqueue(t, d, fmt.Sprint(i))
+		case op < 6:
+			if c, err := d.Claim(); err == nil {
+				leases = append(leases, c.Lease)
+			}
+		case op == 6:
+			clk.Advance(time.Duration(rng.Intn(1500)) * time.Millisecond)
+		case op == 7:
+			if ds, _ := d.Dead(); len(ds) > 0 && rng.Intn(3) == 0 {
+				_ = d.Requeue(ds[0].Task.ID)
+			}
+		case len(leases) > 0:
+			j := rng.Intn(len(leases))
+			l := leases[j]
+			leases = append(leases[:j], leases[j+1:]...)
+			if op == 8 {
+				_ = d.Ack(l)
+			} else {
+				_ = d.Nack(l)
+			}
+		}
+	}
+	st := mustStats(t, d)
+	if len(d.st.delayed) == 0 || st.Dead == 0 || st.InFlight == 0 {
+		t.Fatalf("workload too trivial: %+v, %d delayed", st, len(d.st.delayed))
+	}
+	beforeRestart := replayFile(t, path) // the uncompacted log
+	if !sameState(beforeRestart, d.st) {
+		t.Fatal("uncompacted log does not rebuild the live state")
+	}
+	if err := d.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if got := replayFile(t, path); !sameState(got, d.st) {
+		t.Fatalf("compacted log does not rebuild the live state")
+	}
+	deadBefore, _ := d.Dead()
+	d.Close()
+
+	d = openDisk(t, path, opts...)
+	defer d.Close()
+	if got := mustStats(t, d); got != st {
+		t.Fatalf("Stats after restart = %+v, want %+v", got, st)
+	}
+	deadAfter, _ := d.Dead()
+	if !reflect.DeepEqual(deadAfter, deadBefore) {
+		t.Fatalf("dead-letter queue changed across restart:\n%+v\n%+v", deadBefore, deadAfter)
+	}
+	t.Logf("%+v, %d delayed tasks in the log", st, len(d.st.delayed))
 }

@@ -54,9 +54,11 @@ type Claimed struct {
 
 // Stats is a point-in-time snapshot of queue state.
 type Stats struct {
-	Pending  int
+	Pending  int // claimable now
+	Delayed  int // backing off after a failure, not yet claimable
 	InFlight int
 	Done     int
+	Dead     int // in the dead-letter queue
 }
 
 var (
@@ -70,6 +72,8 @@ var (
 	ErrPayloadTooLarge = errors.New("queue: payload too large")
 	// ErrInvalidDuration means a lease duration was zero or negative.
 	ErrInvalidDuration = errors.New("queue: lease duration must be positive")
+	// ErrNotFound means no task in the dead-letter queue has that ID.
+	ErrNotFound = errors.New("queue: no such dead task")
 	// ErrInvalidKey means an idempotency key was empty or longer than MaxKeyLen.
 	ErrInvalidKey = errors.New("queue: idempotency key must be 1 to 256 bytes")
 )
@@ -99,14 +103,26 @@ type Queue interface {
 	Claim() (Claimed, error)
 	// Ack marks the leased task done and removes it permanently.
 	Ack(l Lease) error
-	// Nack releases the leased task so it can be claimed again.
+	// Nack reports that the leased task failed. It is retried after the
+	// queue's RetryPolicy backoff, or moved to the dead-letter queue if its
+	// attempts are used up. An expired lease counts as a failure too.
 	Nack(l Lease) error
 	// Extend moves a live lease's deadline to now+d and returns the renewed
 	// lease. The token is unchanged: it is still the same claim.
 	Extend(l Lease, d time.Duration) (Lease, error)
-	// Reap returns every task whose lease has expired to the queue and reports
-	// how many. Claim reaps on its own; Reap is for periodic housekeeping.
+	// Reap treats every expired lease as a failed attempt (retry after
+	// backoff, or dead-letter) and reports how many it found. Claim reaps on
+	// its own; Reap is for periodic housekeeping.
 	Reap() (int, error)
+	// Dead lists the dead-letter queue, oldest death first.
+	Dead() ([]DeadTask, error)
+	// Requeue moves a dead task back to the tail of the queue with its
+	// attempts reset, e.g. after fixing whatever made it fail. ErrNotFound if
+	// it is not in the dead-letter queue.
+	Requeue(id TaskID) error
+	// DeleteDead discards a dead task for good. ErrNotFound if it is not in
+	// the dead-letter queue.
+	DeleteDead(id TaskID) error
 	// Stats returns a snapshot of queue counters.
 	Stats() (Stats, error)
 	// Close releases resources. Later calls return ErrClosed.

@@ -70,8 +70,24 @@ type reapResponse struct {
 
 type statsResponse struct {
 	Pending  int `json:"pending"`
+	Delayed  int `json:"delayed"`
 	InFlight int `json:"in_flight"`
 	Done     int `json:"done"`
+	Dead     int `json:"dead"`
+}
+
+type wireDeadTask struct {
+	Task   wireTask  `json:"task"`
+	DiedAt time.Time `json:"died_at"`
+	Reason string    `json:"reason"` // "nacked" or "lease_expired"
+}
+
+type deadResponse struct {
+	Dead []wireDeadTask `json:"dead"`
+}
+
+type idRequest struct {
+	ID queue.TaskID `json:"id"`
 }
 
 type errorResponse struct {
@@ -85,6 +101,7 @@ const (
 	codePayloadTooLarge = "payload_too_large"
 	codeInvalidDuration = "invalid_duration"
 	codeInvalidKey      = "invalid_key"
+	codeNotFound        = "not_found"
 	codeClosed          = "closed"
 	codeBadRequest      = "bad_request"
 	codeUnavailable     = "unavailable"
@@ -103,8 +120,26 @@ var codeErrors = []struct {
 	{codePayloadTooLarge, http.StatusRequestEntityTooLarge, queue.ErrPayloadTooLarge},
 	{codeInvalidDuration, http.StatusBadRequest, queue.ErrInvalidDuration},
 	{codeInvalidKey, http.StatusBadRequest, queue.ErrInvalidKey},
+	{codeNotFound, http.StatusNotFound, queue.ErrNotFound},
 	{codeClosed, http.StatusServiceUnavailable, queue.ErrClosed},
 	{codeBadRequest, http.StatusBadRequest, errBadRequest},
+}
+
+func toWireTask(t queue.Task) wireTask {
+	return wireTask{ID: t.ID, Payload: t.Payload, Attempts: t.Attempts, EnqueuedAt: t.EnqueuedAt}
+}
+
+func (w wireTask) task() queue.Task {
+	return queue.Task{ID: w.ID, Payload: w.Payload, Attempts: w.Attempts, EnqueuedAt: w.EnqueuedAt}
+}
+
+func reasonFromWire(s string) queue.FailReason {
+	for _, r := range []queue.FailReason{queue.FailNacked, queue.FailLeaseExpired} {
+		if r.String() == s {
+			return r
+		}
+	}
+	return 0
 }
 
 func toWireLease(l queue.Lease) wireLease {

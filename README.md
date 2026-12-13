@@ -121,11 +121,34 @@ clock decides expiry, workers' clocks can be wrong without breaking anything.
   strictly increasing token and a deadline (default 30s,
   `WithVisibilityTimeout`). The deadline is authoritative: at that instant the
   lease is dead, and `Ack`/`Nack`/`Extend` fail with `ErrLeaseLost` even if
-  nobody else has claimed the task yet. Expired tasks return to the tail of
-  the queue on the next `Claim` or `Reap`, with their attempts counted.
+  nobody else has claimed the task yet. An expired lease counts as a failed
+  attempt (see retries below) on the next `Claim` or `Reap`.
   `Extend` renews a live lease for long-running work. Only the queue's clock
   decides expiry (injectable with `WithClock`), and the deadline is stored in
   the log, so replay stays deterministic.
+
+- **Retries, backoff and the dead-letter queue.** `WithRetryPolicy` sets
+  `MaxAttempts`, `BaseDelay`, `MaxDelay` and `Jitter`. A failed attempt (a
+  `Nack`, or a lease that expired because the worker crashed or hung) waits
+  `BaseDelay·2^(attempt−1)`, capped at `MaxDelay` and spread by up to
+  `Jitter`, in a "delayed" list ordered by ready time. Delayed tasks never
+  block other work. Once a task's wait is over, the next `Claim` moves it to
+  the tail of the queue; that claim record carries the time, so this needs
+  no extra writes. The engine draws the jitter once and logs the resulting
+  ready time, so replay needs neither a clock nor a random source.
+
+  After `MaxAttempts` claims, the next failure moves the task to the
+  **dead-letter queue** with its reason (`nacked` or `lease_expired`) and
+  time of death. Attempts are counted at claim time, so a task that crashes
+  its worker every time ends up there too. `Dead()` lists the DLQ,
+  `Requeue(id)` sends a task back with its attempts reset, and
+  `DeleteDead(id)` discards it. `Stats` reports `Delayed` and `Dead`.
+
+  The zero policy (the library default) retries immediately with no limit,
+  which is the behavior before this phase. Old logs still replay: a nack or
+  expire record with ready time 0 means "straight back to the tail". The
+  broker exposes the DLQ as `GET /v1/dead`, `POST /v1/dead/requeue` and
+  `POST /v1/dead/delete`.
 
 ## Usage (current API)
 
@@ -188,12 +211,17 @@ You don't need Go installed: tests run in a `golang:1.25` container.
 
 Highlights:
 
-- **Contract suite** (`queue/queuetest`): 27 behaviors every backend must
-  have, including a 16-goroutine claim race and the lease-expiry rules. It runs
-  against the memory queue, the disk queue, and the HTTP client in front of
-  each (54 runs through a real HTTP server).
+- **Contract suite** (`queue/queuetest`): 35 behaviors every backend must
+  have, including a 16-goroutine claim race, the lease-expiry rules, and the
+  exact backoff schedule (no task is claimable a nanosecond before its wait
+  ends). It runs against the memory queue, the disk queue, and the HTTP
+  client in front of each (70 runs through a real HTTP server). Four
+  deliberate bugs are each caught: ignoring the ready time, allowing one
+  extra attempt before the DLQ, skipping backoff for crashed workers, and
+  compaction dropping the DLQ.
 - **Replay test** (`queue/state_test.go`): 5,000 random operations (including
-  keyed enqueues that dedupe, expire and are reused), replayed,
+  keyed enqueues that dedupe, expire and are reused, jittered backoff,
+  dead-lettering, requeue and delete), replayed,
   must rebuild identical state.
 - **Torn-write test** (`internal/wal/wal_test.go`): the log is cut at **every byte
   offset**, and each cut must recover exactly the complete records before it.
@@ -214,7 +242,10 @@ Highlights:
 - **Compaction test** (`queue/compact_test.go`): after 3,000 random operations,
   replaying the compacted log must rebuild a state identical to the live one.
   Keys still inside their window must survive compaction and a restart, and
-  expired ones must be dropped. Deliberately dropping all keys at compaction
+  expired ones must be dropped. A third test runs 3,000 operations with
+  retries and a moving clock: delayed and dead tasks (ready times, attempts,
+  reasons, times of death) must survive compaction and a restart exactly.
+  Deliberately dropping all keys at compaction
   fails this test, and treating a key as alive at the exact end of its window
   fails the expiry test on all four backends.
 - **Multi-process test** (`e2e/`): builds the real binaries, runs a broker, a
@@ -248,6 +279,8 @@ Highlights:
   - [x] Workers apply effects through the sink; e2e requires zero duplicates
   - [x] Enqueue idempotency keys for producer retries, with a dedup window
 - [ ] **5. Dead-letter queue** with exponential backoff
+  - [x] Retry policy, backoff with jitter, DLQ with requeue/delete, broker API
+  - [ ] Broker flags with real defaults; poison-task test with real processes
 - [ ] **6. Chaos harness and invariant verifier**: kills workers by exact PID,
   never by name pattern, all inside Docker Compose
 - [ ] **7. Benchmarks**: throughput and p50/p99 latency at 1, 4 and 16 workers
@@ -268,7 +301,8 @@ broker/
   client.go     queue.Queue implemented against a broker
 queue/
   queue.go      public API: Queue, Task, Lease, errors
-  options.go    visibility timeout and clock options
+  options.go    visibility timeout, clock, dedup window and retry options
+  retry.go      RetryPolicy, backoff schedule, dead-letter types
   state.go      deterministic state machine over records
   engine.go     Queue implementation over a pluggable sink
   memory.go     in-memory backend

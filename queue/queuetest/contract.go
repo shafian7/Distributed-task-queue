@@ -512,6 +512,202 @@ func Run(t *testing.T, newQ Factory) {
 		}
 	})
 
+	// --- Retry policy: backoff and dead-letter queue ---
+
+	t.Run("NackBacksOffExponentially", func(t *testing.T) {
+		clk := NewClock()
+		q := newQ(t, queue.WithClock(clk.Now), queue.WithRetryPolicy(queue.RetryPolicy{
+			BaseDelay: time.Second, MaxDelay: 4 * time.Second,
+		}))
+		mustEnqueue(t, q, "x")
+		// Waits after attempts 1..5: 1s, 2s, 4s, then capped at 4s.
+		for attempt, wait := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 4 * time.Second, 4 * time.Second} {
+			c := mustClaim(t, q)
+			if c.Task.Attempts != attempt+1 {
+				t.Fatalf("attempt %d: Attempts = %d", attempt+1, c.Task.Attempts)
+			}
+			if err := q.Nack(c.Lease); err != nil {
+				t.Fatal(err)
+			}
+			if s := mustStats(t, q); s != (queue.Stats{Delayed: 1}) {
+				t.Fatalf("after nack %d: Stats = %+v", attempt+1, s)
+			}
+			clk.Advance(wait - time.Nanosecond)
+			if _, err := q.Claim(); !errors.Is(err, queue.ErrEmpty) {
+				t.Fatalf("attempt %d: claimable before its %v backoff: %v", attempt+1, wait, err)
+			}
+			clk.Advance(time.Nanosecond) // the wait is over at exactly readyAt
+			if s := mustStats(t, q); s != (queue.Stats{Pending: 1}) {
+				t.Fatalf("after wait %d: Stats = %+v", attempt+1, s)
+			}
+		}
+	})
+
+	// A crashed worker's task (expired lease) backs off like a nack.
+	t.Run("ExpiryBacksOff", func(t *testing.T) {
+		clk := NewClock()
+		q := newQ(t, queue.WithClock(clk.Now), queue.WithVisibilityTimeout(10*time.Second),
+			queue.WithRetryPolicy(queue.RetryPolicy{BaseDelay: 3 * time.Second}))
+		mustEnqueue(t, q, "x")
+		mustClaim(t, q)
+		clk.Advance(10 * time.Second) // lease dies
+		if n, err := q.Reap(); err != nil || n != 1 {
+			t.Fatalf("Reap = %d, %v", n, err)
+		}
+		clk.Advance(3*time.Second - time.Nanosecond)
+		if _, err := q.Claim(); !errors.Is(err, queue.ErrEmpty) {
+			t.Fatalf("claimable during backoff: %v", err)
+		}
+		clk.Advance(time.Nanosecond)
+		if c := mustClaim(t, q); c.Task.Attempts != 2 {
+			t.Fatalf("Attempts = %d", c.Task.Attempts)
+		}
+	})
+
+	// A delayed task that becomes ready joins the tail behind tasks already
+	// waiting, and backoff never blocks other tasks.
+	t.Run("DelayedTaskDoesNotBlockOthers", func(t *testing.T) {
+		clk := NewClock()
+		q := newQ(t, queue.WithClock(clk.Now), queue.WithRetryPolicy(queue.RetryPolicy{BaseDelay: time.Minute}))
+		a := mustEnqueue(t, q, "a")
+		b := mustEnqueue(t, q, "b")
+		if err := q.Nack(mustClaim(t, q).Lease); err != nil { // a backs off
+			t.Fatal(err)
+		}
+		if c := mustClaim(t, q); c.Task.ID != b {
+			t.Fatalf("claimed %s, want %s while %s backs off", c.Task.ID, b, a)
+		}
+		cc := mustEnqueue(t, q, "c")
+		clk.Advance(time.Minute)
+		if c := mustClaim(t, q); c.Task.ID != cc {
+			t.Fatalf("claimed %s, want %s (it was waiting first)", c.Task.ID, cc)
+		}
+		if c := mustClaim(t, q); c.Task.ID != a {
+			t.Fatalf("claimed %s, want retried %s", c.Task.ID, a)
+		}
+	})
+
+	t.Run("JitterStaysInRange", func(t *testing.T) {
+		clk := NewClock()
+		q := newQ(t, queue.WithClock(clk.Now), queue.WithRetryPolicy(queue.RetryPolicy{
+			BaseDelay: time.Second, Jitter: 0.5,
+		}))
+		for i := 0; i < 20; i++ {
+			mustEnqueue(t, q, "x")
+		}
+		for i := 0; i < 20; i++ {
+			if err := q.Nack(mustClaim(t, q).Lease); err != nil {
+				t.Fatal(err)
+			}
+		}
+		clk.Advance(500*time.Millisecond - time.Nanosecond)
+		if s := mustStats(t, q); s.Delayed != 20 {
+			t.Fatalf("before the minimum wait: %+v", s)
+		}
+		clk.Advance(500 * time.Millisecond)
+		if s := mustStats(t, q); s.Pending != 20 {
+			t.Fatalf("after the maximum wait: %+v", s)
+		}
+	})
+
+	t.Run("ExhaustedTaskIsDeadLettered", func(t *testing.T) {
+		clk := NewClock()
+		q := newQ(t, queue.WithClock(clk.Now), queue.WithRetryPolicy(queue.RetryPolicy{MaxAttempts: 3}))
+		id := mustEnqueue(t, q, "poison")
+		for i := 1; i <= 3; i++ {
+			c := mustClaim(t, q)
+			clk.Advance(time.Second)
+			if err := q.Nack(c.Lease); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if s := mustStats(t, q); s != (queue.Stats{Dead: 1}) {
+			t.Fatalf("Stats = %+v, want one dead task", s)
+		}
+		if _, err := q.Claim(); !errors.Is(err, queue.ErrEmpty) {
+			t.Fatalf("dead task still claimable: %v", err)
+		}
+		dead, err := q.Dead()
+		if err != nil || len(dead) != 1 {
+			t.Fatalf("Dead = %+v, %v", dead, err)
+		}
+		d := dead[0]
+		if d.Task.ID != id || string(d.Task.Payload) != "poison" || d.Task.Attempts != 3 ||
+			d.Reason != queue.FailNacked || !d.DiedAt.Equal(clk.Now()) {
+			t.Fatalf("dead task = %+v", d)
+		}
+	})
+
+	// A task that crashes its worker every time is dead-lettered too:
+	// attempts are counted at claim, not on failure.
+	t.Run("CrashingTaskIsDeadLettered", func(t *testing.T) {
+		clk := NewClock()
+		q := newQ(t, queue.WithClock(clk.Now), queue.WithVisibilityTimeout(time.Second),
+			queue.WithRetryPolicy(queue.RetryPolicy{MaxAttempts: 2}))
+		id := mustEnqueue(t, q, "kills workers")
+		for i := 0; i < 2; i++ {
+			mustClaim(t, q)
+			clk.Advance(time.Second) // never acked
+		}
+		if _, err := q.Claim(); !errors.Is(err, queue.ErrEmpty) { // reaps
+			t.Fatalf("Claim = %v", err)
+		}
+		dead, _ := q.Dead()
+		if len(dead) != 1 || dead[0].Task.ID != id || dead[0].Reason != queue.FailLeaseExpired {
+			t.Fatalf("Dead = %+v", dead)
+		}
+	})
+
+	t.Run("DeadLetterLeaseIsLost", func(t *testing.T) {
+		q := newQ(t, queue.WithRetryPolicy(queue.RetryPolicy{MaxAttempts: 1}))
+		mustEnqueue(t, q, "x")
+		c := mustClaim(t, q)
+		if err := q.Nack(c.Lease); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Ack(c.Lease); !errors.Is(err, queue.ErrLeaseLost) {
+			t.Fatalf("Ack of a dead task = %v", err)
+		}
+	})
+
+	t.Run("RequeueAndDeleteDead", func(t *testing.T) {
+		q := newQ(t, queue.WithRetryPolicy(queue.RetryPolicy{MaxAttempts: 1}))
+		a := mustEnqueue(t, q, "a")
+		b := mustEnqueue(t, q, "b")
+		for i := 0; i < 2; i++ {
+			if err := q.Nack(mustClaim(t, q).Lease); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if s := mustStats(t, q); s.Dead != 2 {
+			t.Fatalf("Stats = %+v", s)
+		}
+		if err := q.Requeue(a); err != nil {
+			t.Fatal(err)
+		}
+		c := mustClaim(t, q)
+		if c.Task.ID != a || c.Task.Attempts != 1 {
+			t.Fatalf("requeued claim = %s attempt %d, want %s attempt 1", c.Task.ID, c.Task.Attempts, a)
+		}
+		if err := q.Ack(c.Lease); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.DeleteDead(b); err != nil {
+			t.Fatal(err)
+		}
+		if s := mustStats(t, q); s != (queue.Stats{Done: 1}) {
+			t.Fatalf("Stats = %+v", s)
+		}
+		for _, id := range []queue.TaskID{a, b, "t-99999999"} {
+			if err := q.Requeue(id); !errors.Is(err, queue.ErrNotFound) {
+				t.Fatalf("Requeue(%s) = %v, want ErrNotFound", id, err)
+			}
+			if err := q.DeleteDead(id); !errors.Is(err, queue.ErrNotFound) {
+				t.Fatalf("DeleteDead(%s) = %v, want ErrNotFound", id, err)
+			}
+		}
+	})
+
 	t.Run("ProcessOne", func(t *testing.T) {
 		q := newQ(t)
 		mustEnqueue(t, q, "ok")

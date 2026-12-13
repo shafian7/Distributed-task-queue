@@ -2,6 +2,7 @@ package queue
 
 import (
 	"fmt"
+	"math/rand"
 	"sort"
 	"sync"
 	"time"
@@ -22,6 +23,8 @@ type engine struct {
 	now        func() time.Time
 	visibility time.Duration
 	dedup      time.Duration
+	retry      RetryPolicy
+	rng        *rand.Rand // jitter; guarded by mu
 	st         *state
 	sink       sink // nil for a purely in-memory queue
 	closed     bool
@@ -30,7 +33,11 @@ type engine struct {
 
 func newEngine(st *state, s sink, opts ...Option) *engine {
 	c := newConfig(opts)
-	return &engine{now: c.now, visibility: c.visibility, dedup: c.dedupWindow, st: st, sink: s}
+	return &engine{
+		now: c.now, visibility: c.visibility, dedup: c.dedupWindow, retry: c.retry,
+		rng: rand.New(rand.NewSource(time.Now().UnixNano())),
+		st:  st, sink: s,
+	}
 }
 
 // commit must be called with mu held.
@@ -115,13 +122,13 @@ func (e *engine) Claim() (Claimed, error) {
 	if _, err := e.reapLocked(now); err != nil {
 		return Claimed{}, err
 	}
-	if len(e.st.pending) == 0 {
+	head := e.st.head(now.UnixNano())
+	if head == nil {
 		return Claimed{}, ErrEmpty
 	}
-	head := e.st.pending[0]
 	token := e.st.nextToken + 1
 	deadline := now.Add(e.visibility)
-	if err := e.commit(record{kind: kindClaim, id: head.ID, token: token, at: deadline.UnixNano()}); err != nil {
+	if err := e.commit(record{kind: kindClaim, id: head.ID, token: token, at: deadline.UnixNano(), seq: uint64(now.UnixNano())}); err != nil {
 		return Claimed{}, err
 	}
 	out := *head
@@ -129,10 +136,7 @@ func (e *engine) Claim() (Claimed, error) {
 	return Claimed{Task: out, Lease: Lease{TaskID: head.ID, Token: token, Deadline: deadline, TTL: e.visibility}}, nil
 }
 
-func (e *engine) Ack(l Lease) error  { return e.release(kindAck, l) }
-func (e *engine) Nack(l Lease) error { return e.release(kindNack, l) }
-
-func (e *engine) release(k kind, l Lease) error {
+func (e *engine) Ack(l Lease) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := e.usable(); err != nil {
@@ -141,7 +145,81 @@ func (e *engine) release(k kind, l Lease) error {
 	if _, err := e.liveLeaseLocked(l, e.now()); err != nil {
 		return err
 	}
-	return e.commit(record{kind: k, id: l.TaskID, token: l.Token})
+	return e.commit(record{kind: kindAck, id: l.TaskID, token: l.Token})
+}
+
+func (e *engine) Nack(l Lease) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.usable(); err != nil {
+		return err
+	}
+	now := e.now()
+	h, err := e.liveLeaseLocked(l, now)
+	if err != nil {
+		return err
+	}
+	return e.failLocked(h, FailNacked, now)
+}
+
+// failLocked ends a failed attempt: back off and retry, or dead-letter the
+// task if its attempts are used up. The decision (including jitter) is made
+// here and written into the record, so replay reproduces it exactly.
+// Must be called with mu held.
+func (e *engine) failLocked(h *held, reason FailReason, now time.Time) error {
+	if e.retry.exhausted(h.task.Attempts) {
+		return e.commit(record{kind: kindDead, id: h.task.ID, token: h.token, at: now.UnixNano(), seq: uint64(reason)})
+	}
+	k := kindNack
+	if reason == FailLeaseExpired {
+		k = kindExpire
+	}
+	var readyAt int64 // 0: straight back to the tail of the queue
+	if d := e.backoffLocked(h.task.Attempts); d > 0 {
+		readyAt = now.Add(d).UnixNano()
+	}
+	return e.commit(record{kind: k, id: h.task.ID, token: h.token, at: readyAt})
+}
+
+// backoffLocked is the policy's backoff for attempt with jitter applied.
+func (e *engine) backoffLocked(attempt int) time.Duration {
+	d := e.retry.Backoff(attempt)
+	if d <= 0 || e.retry.Jitter == 0 {
+		return d
+	}
+	spread := time.Duration(float64(d) * e.retry.Jitter)
+	return d - spread + time.Duration(e.rng.Int63n(int64(spread)+1))
+}
+
+func (e *engine) Dead() ([]DeadTask, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.usable(); err != nil {
+		return nil, err
+	}
+	ds := e.st.deadSorted()
+	out := make([]DeadTask, len(ds))
+	for i, d := range ds {
+		t := *d.task
+		t.Payload = append([]byte(nil), d.task.Payload...)
+		out[i] = DeadTask{Task: t, DiedAt: time.Unix(0, d.diedAt).UTC(), Reason: d.reason}
+	}
+	return out, nil
+}
+
+func (e *engine) Requeue(id TaskID) error    { return e.deadOp(kindRequeue, id) }
+func (e *engine) DeleteDead(id TaskID) error { return e.deadOp(kindDeleteDead, id) }
+
+func (e *engine) deadOp(k kind, id TaskID) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.usable(); err != nil {
+		return err
+	}
+	if _, ok := e.st.dead[id]; !ok {
+		return ErrNotFound
+	}
+	return e.commit(record{kind: k, id: id})
 }
 
 func (e *engine) Extend(l Lease, d time.Duration) (Lease, error) {
@@ -183,7 +261,7 @@ func (e *engine) liveLeaseLocked(l Lease, now time.Time) (*held, error) {
 		return nil, err
 	}
 	if now.UnixNano() >= h.deadline {
-		if err := e.commit(record{kind: kindExpire, id: l.TaskID, token: l.Token}); err != nil {
+		if err := e.failLocked(h, FailLeaseExpired, now); err != nil {
 			return nil, err
 		}
 		return nil, ErrLeaseLost
@@ -205,7 +283,7 @@ func (e *engine) reapLocked(now time.Time) (int, error) {
 	}
 	sort.Slice(expired, func(i, j int) bool { return expired[i].token < expired[j].token })
 	for i, h := range expired {
-		if err := e.commit(record{kind: kindExpire, id: h.task.ID, token: h.token}); err != nil {
+		if err := e.failLocked(h, FailLeaseExpired, now); err != nil {
 			return i, err
 		}
 	}
@@ -218,7 +296,16 @@ func (e *engine) Stats() (Stats, error) {
 	if e.closed {
 		return Stats{}, ErrClosed
 	}
-	return Stats{Pending: len(e.st.pending), InFlight: len(e.st.inFlight), Done: e.st.done}, nil
+	// Delayed tasks whose wait is over count as pending: they join the queue
+	// on the next claim.
+	ready := e.st.readyDelayed(e.now().UnixNano())
+	return Stats{
+		Pending:  len(e.st.pending) + ready,
+		Delayed:  len(e.st.delayed) - ready,
+		InFlight: len(e.st.inFlight),
+		Done:     e.st.done,
+		Dead:     len(e.st.dead),
+	}, nil
 }
 
 func (e *engine) Close() error {

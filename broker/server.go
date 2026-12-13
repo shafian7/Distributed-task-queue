@@ -37,6 +37,9 @@ func NewServer(q queue.Queue, log *slog.Logger) *Server {
 	s.mux.HandleFunc("POST /v1/extend", s.extend)
 	s.mux.HandleFunc("POST /v1/reap", s.reap)
 	s.mux.HandleFunc("GET /v1/stats", s.stats)
+	s.mux.HandleFunc("GET /v1/dead", s.dead)
+	s.mux.HandleFunc("POST /v1/dead/requeue", s.requeue)
+	s.mux.HandleFunc("POST /v1/dead/delete", s.deleteDead)
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
@@ -77,15 +80,7 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, claimResponse{
-		Task: wireTask{
-			ID:         c.Task.ID,
-			Payload:    c.Task.Payload,
-			Attempts:   c.Task.Attempts,
-			EnqueuedAt: c.Task.EnqueuedAt,
-		},
-		Lease: toWireLease(c.Lease),
-	})
+	writeJSON(w, http.StatusOK, claimResponse{Task: toWireTask(c.Task), Lease: toWireLease(c.Lease)})
 }
 
 func (s *Server) ack(w http.ResponseWriter, r *http.Request)  { s.release(w, r, s.q.Ack) }
@@ -131,7 +126,37 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, statsResponse{Pending: st.Pending, InFlight: st.InFlight, Done: st.Done})
+	writeJSON(w, http.StatusOK, statsResponse{
+		Pending: st.Pending, Delayed: st.Delayed, InFlight: st.InFlight, Done: st.Done, Dead: st.Dead,
+	})
+}
+
+func (s *Server) dead(w http.ResponseWriter, r *http.Request) {
+	ds, err := s.q.Dead()
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	out := deadResponse{Dead: make([]wireDeadTask, len(ds))}
+	for i, d := range ds {
+		out.Dead[i] = wireDeadTask{Task: toWireTask(d.Task), DiedAt: d.DiedAt, Reason: d.Reason.String()}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) requeue(w http.ResponseWriter, r *http.Request)    { s.deadOp(w, r, s.q.Requeue) }
+func (s *Server) deleteDead(w http.ResponseWriter, r *http.Request) { s.deadOp(w, r, s.q.DeleteDead) }
+
+func (s *Server) deadOp(w http.ResponseWriter, r *http.Request, op func(queue.TaskID) error) {
+	var req idRequest
+	if !s.decode(w, r, &req) {
+		return
+	}
+	if err := op(req.ID); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // decode reads a JSON body into v, answering 413/400 itself on failure.

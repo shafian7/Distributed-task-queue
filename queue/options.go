@@ -15,6 +15,7 @@ type config struct {
 	now         func() time.Time
 	visibility  time.Duration
 	dedupWindow time.Duration
+	retry       RetryPolicy
 }
 
 func newConfig(opts []Option) config {
@@ -55,4 +56,13 @@ func WithDedupWindow(d time.Duration) Option {
 			c.dedupWindow = d
 		}
 	}
+}
+
+// WithRetryPolicy sets backoff and the dead-letter limit for failed attempts
+// (see RetryPolicy). An invalid policy panics: it is a programming error.
+func WithRetryPolicy(p RetryPolicy) Option {
+	if err := p.Validate(); err != nil {
+		panic(err)
+	}
+	return func(c *config) { c.retry = p }
 }
