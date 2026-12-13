@@ -21,6 +21,7 @@ type engine struct {
 	mu         sync.Mutex
 	now        func() time.Time
 	visibility time.Duration
+	dedup      time.Duration
 	st         *state
 	sink       sink // nil for a purely in-memory queue
 	closed     bool
@@ -29,7 +30,7 @@ type engine struct {
 
 func newEngine(st *state, s sink, opts ...Option) *engine {
 	c := newConfig(opts)
-	return &engine{now: c.now, visibility: c.visibility, st: st, sink: s}
+	return &engine{now: c.now, visibility: c.visibility, dedup: c.dedupWindow, st: st, sink: s}
 }
 
 // commit must be called with mu held.
@@ -58,25 +59,50 @@ func (e *engine) usable() error {
 }
 
 func (e *engine) Enqueue(payload []byte) (TaskID, error) {
+	id, _, err := e.enqueue("", payload)
+	return id, err
+}
+
+func (e *engine) EnqueueIdempotent(key string, payload []byte) (TaskID, bool, error) {
+	if len(key) == 0 || len(key) > MaxKeyLen {
+		return "", false, ErrInvalidKey
+	}
+	return e.enqueue(key, payload)
+}
+
+func (e *engine) enqueue(key string, payload []byte) (TaskID, bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := e.usable(); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if len(payload) > MaxPayload {
-		return "", ErrPayloadTooLarge
+		return "", false, ErrPayloadTooLarge
+	}
+	now := e.now().UnixNano()
+	if key != "" {
+		// Like a lease, a key is dead at the instant its window ends.
+		if k, ok := e.st.keys[key]; ok && now < k.at+int64(e.dedup) {
+			return taskIDFor(k.seq), false, nil
+		}
 	}
 	seq := e.st.nextID + 1
 	err := e.commit(record{
 		kind:    kindEnqueue,
 		seq:     seq,
-		at:      e.now().UnixNano(),
+		at:      now,
 		payload: append([]byte(nil), payload...),
+		key:     key,
 	})
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	return taskIDFor(seq), nil
+	return taskIDFor(seq), true, nil
+}
+
+// keyCutoffLocked is the enqueue time at or before which keys have expired.
+func (e *engine) keyCutoffLocked() int64 {
+	return e.now().UnixNano() - int64(e.dedup)
 }
 
 func (e *engine) Claim() (Claimed, error) {

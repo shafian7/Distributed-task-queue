@@ -11,6 +11,8 @@ import (
 //
 //	body := kind:u8 seq:u64 token:u64 at:i64 attempts:u32 done:u64
 //	        idLen:u16 id[idLen] payload[rest]                (little endian)
+//
+// Enqueue and key records carry the idempotency key in the id slot.
 
 const (
 	fixedBodySize = 1 + 8 + 8 + 8 + 4 + 8 + 2
@@ -31,8 +33,19 @@ var ErrCorrupt = wal.ErrCorrupt
 // RecoveryInfo describes what opening a log found.
 type RecoveryInfo = wal.Info
 
+// keyInIDSlot reports whether k's records store their key in the id slot.
+func keyInIDSlot(k kind) bool { return k == kindEnqueue || k == kindKey }
+
 // encodeBody appends the encoding of r to dst.
 func encodeBody(dst []byte, r record) ([]byte, error) {
+	if keyInIDSlot(r.kind) {
+		if r.id != "" {
+			return dst, fmt.Errorf("queue: %v record cannot carry a task id", r.kind)
+		}
+		r.id = TaskID(r.key)
+	} else if r.key != "" {
+		return dst, fmt.Errorf("queue: %v record cannot carry a key", r.kind)
+	}
 	if len(r.id) > maxIDLen {
 		return dst, fmt.Errorf("queue: task id longer than %d bytes", maxIDLen)
 	}
@@ -70,7 +83,11 @@ func decodeBody(b []byte) (record, error) {
 	if len(rest) < idLen {
 		return record{}, fmt.Errorf("id length %d exceeds body", idLen)
 	}
-	r.id = TaskID(rest[:idLen])
+	if keyInIDSlot(r.kind) {
+		r.key = string(rest[:idLen])
+	} else {
+		r.id = TaskID(rest[:idLen])
+	}
 	if p := rest[idLen:]; len(p) > 0 {
 		r.payload = append([]byte(nil), p...)
 	}

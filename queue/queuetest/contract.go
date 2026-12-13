@@ -6,6 +6,7 @@ package queuetest
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -379,6 +380,135 @@ func Run(t *testing.T, newQ Factory) {
 		want := []queue.TaskID{"t-00000004", held[0].Task.ID, held[2].Task.ID}
 		if fmt.Sprint(order) != fmt.Sprint(want) {
 			t.Fatalf("claim order after reap = %v, want %v", order, want)
+		}
+	})
+
+	t.Run("IdempotentEnqueueDedupes", func(t *testing.T) {
+		q := newQ(t)
+		id, created, err := q.EnqueueIdempotent("order-42", []byte("a"))
+		if err != nil || !created {
+			t.Fatalf("first = %s, %v, %v", id, created, err)
+		}
+		// A retry, even with another payload, returns the same task.
+		id2, created2, err := q.EnqueueIdempotent("order-42", []byte("b"))
+		if err != nil || created2 || id2 != id {
+			t.Fatalf("retry = %s, %v, %v; want %s, false", id2, created2, err, id)
+		}
+		other, created3, err := q.EnqueueIdempotent("order-43", []byte("c"))
+		if err != nil || !created3 || other == id {
+			t.Fatalf("other key = %s, %v, %v", other, created3, err)
+		}
+		plain := mustEnqueue(t, q, "plain") // keyless enqueues are unaffected
+		if s := mustStats(t, q); s.Pending != 3 {
+			t.Fatalf("Stats = %+v, want 3 pending", s)
+		}
+		c := mustClaim(t, q)
+		if c.Task.ID != id || string(c.Task.Payload) != "a" {
+			t.Fatalf("claimed %s %q, want %s with the first payload", c.Task.ID, c.Task.Payload, id)
+		}
+		_ = plain
+	})
+
+	// The key outlives the task: a retry after the task is done must not
+	// bring it back.
+	t.Run("IdempotentKeyOutlivesTask", func(t *testing.T) {
+		q := newQ(t)
+		id, _, err := q.EnqueueIdempotent("k", []byte("x"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := mustClaim(t, q)
+		if got, created, _ := q.EnqueueIdempotent("k", nil); got != id || created {
+			t.Fatalf("retry while in flight = %s, %v", got, created)
+		}
+		if err := q.Ack(c.Lease); err != nil {
+			t.Fatal(err)
+		}
+		if got, created, _ := q.EnqueueIdempotent("k", nil); got != id || created {
+			t.Fatalf("retry after ack = %s, %v", got, created)
+		}
+		if s := mustStats(t, q); s != (queue.Stats{Done: 1}) {
+			t.Fatalf("Stats = %+v, want only the one done task", s)
+		}
+	})
+
+	t.Run("IdempotentKeyExpires", func(t *testing.T) {
+		clk := NewClock()
+		q := newQ(t, queue.WithClock(clk.Now), queue.WithDedupWindow(time.Minute))
+		id, _, _ := q.EnqueueIdempotent("k", nil)
+		clk.Advance(time.Minute - time.Nanosecond)
+		if got, created, _ := q.EnqueueIdempotent("k", nil); got != id || created {
+			t.Fatalf("just inside window = %s, %v", got, created)
+		}
+		clk.Advance(time.Nanosecond) // the window ends: the key is forgotten
+		id2, created, err := q.EnqueueIdempotent("k", nil)
+		if err != nil || !created || id2 == id {
+			t.Fatalf("after window = %s, %v, %v; want a new task", id2, created, err)
+		}
+		// The new task's window starts from its own enqueue.
+		clk.Advance(30 * time.Second)
+		if got, created, _ := q.EnqueueIdempotent("k", nil); got != id2 || created {
+			t.Fatalf("retry of new task = %s, %v", got, created)
+		}
+	})
+
+	t.Run("IdempotentKeyValidation", func(t *testing.T) {
+		q := newQ(t)
+		for _, k := range []string{"", strings.Repeat("k", queue.MaxKeyLen+1)} {
+			if _, _, err := q.EnqueueIdempotent(k, nil); !errors.Is(err, queue.ErrInvalidKey) {
+				t.Fatalf("key of %d bytes: %v", len(k), err)
+			}
+		}
+		if _, _, err := q.EnqueueIdempotent("k", make([]byte, queue.MaxPayload+1)); !errors.Is(err, queue.ErrPayloadTooLarge) {
+			t.Fatalf("oversized: %v", err)
+		}
+		// A failed enqueue must not reserve the key.
+		if _, created, err := q.EnqueueIdempotent("k", nil); err != nil || !created {
+			t.Fatalf("after rejected payload = %v, %v", created, err)
+		}
+		if _, created, err := q.EnqueueIdempotent(strings.Repeat("k", queue.MaxKeyLen), nil); err != nil || !created {
+			t.Fatalf("max-length key = %v, %v", created, err)
+		}
+		q.Close()
+		if _, _, err := q.EnqueueIdempotent("z", nil); !errors.Is(err, queue.ErrClosed) {
+			t.Fatalf("after close: %v", err)
+		}
+	})
+
+	t.Run("ConcurrentIdempotentEnqueue", func(t *testing.T) {
+		q := newQ(t)
+		const n = 16
+		var wg sync.WaitGroup
+		var createdCount atomic.Int32
+		ids := make([]queue.TaskID, n)
+		start := make(chan struct{})
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				id, created, err := q.EnqueueIdempotent("same", []byte(fmt.Sprint(i)))
+				if err != nil {
+					t.Error(err)
+				}
+				if created {
+					createdCount.Add(1)
+				}
+				ids[i] = id
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		if createdCount.Load() != 1 {
+			t.Fatalf("%d callers created a task, want 1", createdCount.Load())
+		}
+		for _, id := range ids {
+			if id != ids[0] {
+				t.Fatalf("callers got different IDs: %v", ids)
+			}
+		}
+		if s := mustStats(t, q); s.Pending != 1 {
+			t.Fatalf("Stats = %+v", s)
 		}
 	})
 

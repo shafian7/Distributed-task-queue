@@ -50,12 +50,21 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request) {
 	if !s.decode(w, r, &req) {
 		return
 	}
-	id, err := s.q.Enqueue(req.Payload)
+	var (
+		id      queue.TaskID
+		created = true
+		err     error
+	)
+	if req.Key == "" {
+		id, err = s.q.Enqueue(req.Payload)
+	} else {
+		id, created, err = s.q.EnqueueIdempotent(req.Key, req.Payload)
+	}
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, enqueueResponse{ID: id})
+	writeJSON(w, http.StatusOK, enqueueResponse{ID: id, Created: created})
 }
 
 func (s *Server) claim(w http.ResponseWriter, r *http.Request) {

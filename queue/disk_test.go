@@ -296,3 +296,22 @@ func runKillRounds(t *testing.T, compactEvery int) {
 	}
 	t.Logf("recovered: %d pending, %d done; reported %d enqueues, %d acks", len(pending), done, len(enqueued), len(acked))
 }
+
+// Keys come back from a plain (uncompacted) log on restart.
+func TestDiskRestartKeepsKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.log")
+	d := openDisk(t, path)
+	id, _, err := d.EnqueueIdempotent("order-1", []byte("x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	d = openDisk(t, path)
+	defer d.Close()
+	if got, created, err := d.EnqueueIdempotent("order-1", []byte("x")); err != nil || created || got != id {
+		t.Fatalf("retry after restart = %s, %v, %v; want %s", got, created, err, id)
+	}
+	if s := mustStats(t, d); s.Pending != 1 {
+		t.Fatalf("Stats = %+v", s)
+	}
+}

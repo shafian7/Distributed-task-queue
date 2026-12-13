@@ -29,8 +29,12 @@ func randomWorkload(t *testing.T, q Queue, rng *rand.Rand, n int) []Lease {
 	var leases []Lease
 	for i := 0; i < n; i++ {
 		switch op := rng.Intn(10); {
-		case op < 4:
+		case op < 2:
 			if _, err := q.Enqueue([]byte(fmt.Sprint("p", i))); err != nil {
+				t.Fatal(err)
+			}
+		case op < 4:
+			if _, _, err := q.EnqueueIdempotent(fmt.Sprint("key-", rng.Intn(n/2)), []byte(fmt.Sprint("p", i))); err != nil {
 				t.Fatal(err)
 			}
 		case op < 7:
@@ -201,4 +205,58 @@ func TestCompactOnClosedQueue(t *testing.T) {
 	if err := d.Compact(); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Compact after Close = %v, want ErrClosed", err)
 	}
+}
+
+// Compaction keeps keys inside their window, so a producer retry after a
+// compaction and a restart still dedupes, and drops expired ones.
+func TestCompactKeepsLiveKeysDropsExpired(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.log")
+	clk := newFakeClock()
+	opts := []Option{WithClock(clk.Now), WithDedupWindow(time.Minute)}
+	d := openDisk(t, path, opts...)
+	old, _, _ := d.EnqueueIdempotent("old", nil)
+	c := mustClaim(t, d)
+	if err := d.Ack(c.Lease); err != nil { // done: only the key remembers it
+		t.Fatal(err)
+	}
+	clk.Advance(40 * time.Second)
+	recent, _, _ := d.EnqueueIdempotent("recent", nil)
+	c = mustClaim(t, d)
+	if err := d.Ack(c.Lease); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(20 * time.Second) // "old" expires now; "recent" has 40s left
+
+	if err := d.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.st.keys["old"]; ok {
+		t.Fatal("expired key survived compaction")
+	}
+	if got := replayFile(t, path); !sameState(got, d.st) {
+		t.Fatalf("compacted log does not rebuild the live state:\n live %#v\n log  %#v", *d.st, *got)
+	}
+	d.Close()
+
+	d = openDisk(t, path, opts...)
+	defer d.Close()
+	if id, created, _ := d.EnqueueIdempotent("recent", nil); id != recent || created {
+		t.Fatalf("retry after compaction+restart = %s, %v; want %s", id, created, recent)
+	}
+	if id, created, _ := d.EnqueueIdempotent("old", nil); id == old || !created {
+		t.Fatalf("expired key = %s, %v; want a new task", id, created)
+	}
+}
+
+// sameState is reflect.DeepEqual, except that an empty pending queue equals a
+// nil one (draining a slice leaves it empty; replay never creates it).
+func sameState(a, b *state) bool {
+	ca, cb := *a, *b
+	if len(ca.pending) == 0 {
+		ca.pending = nil
+	}
+	if len(cb.pending) == 0 {
+		cb.pending = nil
+	}
+	return reflect.DeepEqual(&ca, &cb)
 }

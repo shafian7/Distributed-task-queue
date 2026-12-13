@@ -46,6 +46,8 @@ func TestCodecRoundTrip(t *testing.T) {
 		record{kind: kindEnqueue, seq: 3, at: -5}, // negative time, nil payload
 		record{kind: kindAck, id: TaskID(bytes.Repeat([]byte("x"), maxIDLen)), token: 1<<64 - 1},
 		record{kind: kindTask, id: "t-1", seq: 99, attempts: 9, done: 12, payload: []byte{0, 1, 2}},
+		record{kind: kindEnqueue, seq: 4, at: 7, key: "order-42", payload: []byte("p")},
+		record{kind: kindKey, seq: 4, at: 7, key: "order-42"},
 	)
 	for _, r := range recs {
 		body, err := encodeBody(nil, r)
@@ -90,5 +92,23 @@ func TestOversizedPayloadRejectedByCodec(t *testing.T) {
 	_, err := encodeBody(nil, record{kind: kindEnqueue, payload: make([]byte, MaxPayload+1)})
 	if !errors.Is(err, ErrPayloadTooLarge) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// Keys travel in the id slot, so a record must not carry both, and records
+// that have a task id cannot carry a key.
+func TestCodecKeySlot(t *testing.T) {
+	for name, r := range map[string]record{
+		"enqueue with id": {kind: kindEnqueue, id: "t-1", key: "k"},
+		"claim with key":  {kind: kindClaim, id: "t-1", key: "k"},
+	} {
+		if _, err := encodeBody(nil, r); err == nil {
+			t.Errorf("%s: encoded", name)
+		}
+	}
+	// An enqueue written before keys existed (empty id slot) has no key.
+	body, _ := encodeBody(nil, record{kind: kindEnqueue, seq: 1})
+	if r, _ := decodeBody(body); r.key != "" || r.id != "" {
+		t.Fatalf("decoded %+v", r)
 	}
 }

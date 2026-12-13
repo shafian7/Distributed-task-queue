@@ -19,14 +19,20 @@ func (s *recordingSink) close() error          { return nil }
 func TestReplayReproducesState(t *testing.T) {
 	rec := &recordingSink{}
 	clk := newFakeClock()
-	e := newEngine(newState(), rec, WithClock(clk.Now), WithVisibilityTimeout(5*time.Second))
+	e := newEngine(newState(), rec, WithClock(clk.Now), WithVisibilityTimeout(5*time.Second), WithDedupWindow(10*time.Second))
 	rng := rand.New(rand.NewSource(1))
 	var leases []Lease
 
 	for i := 0; i < 5000; i++ {
 		switch op := rng.Intn(12); {
-		case op < 4:
+		case op < 2:
 			if _, err := e.Enqueue([]byte(fmt.Sprint(i))); err != nil {
+				t.Fatal(err)
+			}
+		case op < 4:
+			// A small key pool: some retries dedupe, some keys expire and
+			// are reused for a new task.
+			if _, _, err := e.EnqueueIdempotent(fmt.Sprint("key-", rng.Intn(50)), []byte(fmt.Sprint(i))); err != nil {
 				t.Fatal(err)
 			}
 		case op < 7:
@@ -68,6 +74,9 @@ func TestReplayReproducesState(t *testing.T) {
 			t.Fatalf("record %d: %v", i, err)
 		}
 	}
+	if len(e.st.keys) < 20 {
+		t.Fatalf("workload left only %d keys", len(e.st.keys))
+	}
 	if !reflect.DeepEqual(e.st, replayed) {
 		t.Fatalf("replayed state differs:\n live=%+v\n replay=%+v", e.st, replayed)
 	}
@@ -83,6 +92,10 @@ func TestApplyRejectsInconsistentRecords(t *testing.T) {
 		"extend wrong token": {{kind: kindEnqueue, seq: 1}, {kind: kindClaim, id: "t-00000001", token: 1}, {kind: kindExtend, id: "t-00000001", token: 2}},
 		"expire not leased":  {{kind: kindExpire, id: "t-00000001", token: 1}},
 		"unknown kind":       {{kind: 99}},
+		"key without snap":   {{kind: kindKey, key: "k", seq: 1}},
+		"key empty":          {{kind: kindSnapshot, seq: 5}, {kind: kindKey, seq: 1}},
+		"key beyond snap":    {{kind: kindSnapshot, seq: 5}, {kind: kindKey, key: "k", seq: 6}},
+		"key twice":          {{kind: kindSnapshot, seq: 5}, {kind: kindKey, key: "k", seq: 1}, {kind: kindKey, key: "k", seq: 2}},
 	}
 	for name, recs := range cases {
 		t.Run(name, func(t *testing.T) {

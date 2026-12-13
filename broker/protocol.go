@@ -10,8 +10,8 @@
 // The client never retries on its own. A request that fails in transit may
 // or may not have been applied by the broker: an Ack whose response was lost
 // is done, and retrying it returns ErrLeaseLost. Callers that need retries
-// must treat that answer as ambiguous (phase 4's idempotency keys exist for
-// exactly this).
+// must treat that answer as ambiguous. For enqueue, idempotency keys make a
+// retry safe: POST /v1/enqueue with the same "key" returns the same task.
 package broker
 
 import (
@@ -38,10 +38,12 @@ type wireLease struct {
 
 type enqueueRequest struct {
 	Payload []byte `json:"payload"`
+	Key     string `json:"key,omitempty"` // optional idempotency key
 }
 
 type enqueueResponse struct {
-	ID queue.TaskID `json:"id"`
+	ID      queue.TaskID `json:"id"`
+	Created bool         `json:"created"` // false: the key was already used
 }
 
 type claimResponse struct {
@@ -82,6 +84,7 @@ const (
 	codeLeaseLost       = "lease_lost"
 	codePayloadTooLarge = "payload_too_large"
 	codeInvalidDuration = "invalid_duration"
+	codeInvalidKey      = "invalid_key"
 	codeClosed          = "closed"
 	codeBadRequest      = "bad_request"
 	codeUnavailable     = "unavailable"
@@ -99,6 +102,7 @@ var codeErrors = []struct {
 	{codeLeaseLost, http.StatusConflict, queue.ErrLeaseLost},
 	{codePayloadTooLarge, http.StatusRequestEntityTooLarge, queue.ErrPayloadTooLarge},
 	{codeInvalidDuration, http.StatusBadRequest, queue.ErrInvalidDuration},
+	{codeInvalidKey, http.StatusBadRequest, queue.ErrInvalidKey},
 	{codeClosed, http.StatusServiceUnavailable, queue.ErrClosed},
 	{codeBadRequest, http.StatusBadRequest, errBadRequest},
 }

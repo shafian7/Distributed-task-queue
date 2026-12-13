@@ -5,16 +5,20 @@ import "time"
 // DefaultVisibilityTimeout is how long a claim lasts unless extended.
 const DefaultVisibilityTimeout = 30 * time.Second
 
+// DefaultDedupWindow is how long an enqueue idempotency key is remembered.
+const DefaultDedupWindow = time.Hour
+
 // Option configures a queue.
 type Option func(*config)
 
 type config struct {
-	now        func() time.Time
-	visibility time.Duration
+	now         func() time.Time
+	visibility  time.Duration
+	dedupWindow time.Duration
 }
 
 func newConfig(opts []Option) config {
-	c := config{now: time.Now, visibility: DefaultVisibilityTimeout}
+	c := config{now: time.Now, visibility: DefaultVisibilityTimeout, dedupWindow: DefaultDedupWindow}
 	for _, o := range opts {
 		o(&c)
 	}
@@ -37,6 +41,18 @@ func WithClock(now func() time.Time) Option {
 	return func(c *config) {
 		if now != nil {
 			c.now = now
+		}
+	}
+}
+
+// WithDedupWindow sets how long EnqueueIdempotent remembers a key, measured
+// from the first enqueue. A retry after the window creates a new task, so it
+// must comfortably exceed how long producers keep retrying. Keys are kept in
+// memory and in the log; compaction drops expired ones.
+func WithDedupWindow(d time.Duration) Option {
+	return func(c *config) {
+		if d > 0 {
+			c.dedupWindow = d
 		}
 	}
 }

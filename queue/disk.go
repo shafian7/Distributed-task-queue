@@ -46,8 +46,9 @@ func OpenDisk(path string, opts ...Option) (*Disk, error) {
 	return &Disk{engine: newEngine(st, s, opts...), log: s, lock: lock, recovery: info}, nil
 }
 
-// Compact rewrites the log to hold only live state: one snapshot record plus
-// one record per pending or in-flight task. Acked tasks and their history are
+// Compact rewrites the log to hold only live state: one snapshot record, one
+// record per idempotency key still inside its dedup window, and one per
+// pending or in-flight task. Acked tasks, their history and expired keys are
 // dropped. Leases stay valid across compaction, and it is safe to crash at any
 // point during it. Other operations wait while it runs.
 func (d *Disk) Compact() error {
@@ -56,10 +57,16 @@ func (d *Disk) Compact() error {
 	if err := d.usable(); err != nil {
 		return err
 	}
-	fatal, err := d.log.replaceWith(d.st.snapshot())
+	cutoff := d.keyCutoffLocked()
+	fatal, err := d.log.replaceWith(d.st.snapshot(cutoff))
 	if fatal {
 		d.broken = fmt.Errorf("queue: compaction could not be made durable, reopen required: %w", err)
 		return d.broken
+	}
+	if err == nil {
+		// Expired keys are gone from the log; drop them from memory too, so
+		// the live state still equals what the log replays to.
+		d.st.pruneKeys(cutoff)
 	}
 	return err
 }

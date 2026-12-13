@@ -70,7 +70,12 @@ var (
 	ErrPayloadTooLarge = errors.New("queue: payload too large")
 	// ErrInvalidDuration means a lease duration was zero or negative.
 	ErrInvalidDuration = errors.New("queue: lease duration must be positive")
+	// ErrInvalidKey means an idempotency key was empty or longer than MaxKeyLen.
+	ErrInvalidKey = errors.New("queue: idempotency key must be 1 to 256 bytes")
 )
+
+// MaxKeyLen is the longest accepted enqueue idempotency key, in bytes.
+const MaxKeyLen = 256
 
 // MaxPayload is the largest payload any backend accepts. A fixed bound lets
 // the log reader treat an absurd record length as damage rather than trying
@@ -82,6 +87,13 @@ const MaxPayload = 16 << 20
 type Queue interface {
 	// Enqueue adds a task and returns its ID. The payload is copied.
 	Enqueue(payload []byte) (TaskID, error)
+	// EnqueueIdempotent is Enqueue for producers that retry. The first call
+	// with a key adds a task (created == true). Any later call with the same
+	// key within the queue's dedup window returns that task's ID with
+	// created == false and adds nothing, whatever state the task is in (even
+	// done) and whatever payload is passed. So a producer whose Enqueue
+	// response was lost can simply retry with the same key.
+	EnqueueIdempotent(key string, payload []byte) (id TaskID, created bool, err error)
 	// Claim hands out the oldest available task under a new lease lasting the
 	// queue's visibility timeout, or ErrEmpty.
 	Claim() (Claimed, error)

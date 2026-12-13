@@ -23,6 +23,8 @@ const (
 
 	kindExtend kind = 8 // in-flight lease gets a new deadline
 	kindExpire kind = 9 // in-flight lease passed its deadline -> tail of pending
+
+	kindKey kind = 10 // compacted logs: one remembered enqueue idempotency key
 )
 
 // record is one state transition. Every mutation of a queue is expressed as a
@@ -31,7 +33,7 @@ const (
 //
 // Field meaning depends on kind (the on-disk layout is fixed):
 //
-//	enqueue   seq=task sequence, at=EnqueuedAt, payload
+//	enqueue   seq=task sequence, at=EnqueuedAt, payload, key (optional)
 //	claim     id, token, at=lease deadline
 //	ack/nack  id, token
 //	extend    id, token, at=new lease deadline
@@ -39,7 +41,10 @@ const (
 //	snapshot  seq=nextID, token=nextToken, done
 //	task      id, at=EnqueuedAt, attempts, payload; if in flight: token and
 //	          seq=lease deadline
+//	key       key, seq=task sequence, at=EnqueuedAt
 //
+// On disk, key travels in the id slot (enqueue and key records have no id of
+// their own), so logs written before keys existed still read correctly.
 // Times are unix nanoseconds taken from the queue's clock by the engine.
 type record struct {
 	kind     kind
@@ -50,6 +55,7 @@ type record struct {
 	payload  []byte
 	attempts uint32
 	done     uint64
+	key      string
 }
 
 // state is the deterministic core of a queue. It does no I/O, takes no locks
@@ -60,6 +66,15 @@ type state struct {
 	pending   []*Task          // FIFO
 	inFlight  map[TaskID]*held // claimed, not yet acked
 	done      int
+	// keys maps enqueue idempotency keys to the task they created. The state
+	// keeps every key it is given; the engine decides when one has expired
+	// (its dedup window), and compaction drops expired ones.
+	keys map[string]keyEntry
+}
+
+type keyEntry struct {
+	seq uint64 // the task's sequence number (its ID is taskIDFor(seq))
+	at  int64  // when it was enqueued, unix nanos
 }
 
 type held struct {
@@ -69,7 +84,7 @@ type held struct {
 }
 
 func newState() *state {
-	return &state{inFlight: make(map[TaskID]*held)}
+	return &state{inFlight: make(map[TaskID]*held), keys: make(map[string]keyEntry)}
 }
 
 func taskIDFor(seq uint64) TaskID { return TaskID(fmt.Sprintf("t-%08d", seq)) }
@@ -93,6 +108,10 @@ func (s *state) apply(r record) error {
 			return fmt.Errorf("enqueue: seq %d not after %d", r.seq, s.nextID)
 		}
 		s.nextID = r.seq
+		if r.key != "" {
+			// Replaces an expired entry for the same key, if any.
+			s.keys[r.key] = keyEntry{seq: r.seq, at: r.at}
+		}
 		s.pending = append(s.pending, &Task{
 			ID:         taskIDFor(r.seq),
 			Payload:    r.payload,
@@ -178,19 +197,50 @@ func (s *state) apply(r record) error {
 			s.inFlight[r.id] = &held{task: t, token: r.token, deadline: int64(r.seq)}
 		}
 
+	case kindKey:
+		if r.key == "" {
+			return fmt.Errorf("key: empty key")
+		}
+		if r.seq == 0 || r.seq > s.nextID {
+			return fmt.Errorf("key %q: seq %d outside snapshot's 1..%d", r.key, r.seq, s.nextID)
+		}
+		if _, dup := s.keys[r.key]; dup {
+			return fmt.Errorf("key %q: recorded twice", r.key)
+		}
+		s.keys[r.key] = keyEntry{seq: r.seq, at: r.at}
+
 	default:
 		return fmt.Errorf("unknown record kind %d", r.kind)
 	}
 	return nil
 }
 
-// snapshot returns records that rebuild exactly this state when applied to an
-// empty one: the counters, then pending tasks in queue order, then in-flight
-// tasks with their lease tokens (in token order, so output is deterministic).
-// Records share payload slices with the state; callers must not modify them.
-func (s *state) snapshot() []record {
-	recs := make([]record, 0, 1+len(s.pending)+len(s.inFlight))
+// pruneKeys forgets idempotency keys enqueued at or before cutoff.
+func (s *state) pruneKeys(cutoff int64) {
+	for k, e := range s.keys {
+		if e.at <= cutoff {
+			delete(s.keys, k)
+		}
+	}
+}
+
+// snapshot returns records that rebuild this state when applied to an empty
+// one: the counters, then idempotency keys enqueued after keysAfter (unix
+// nanos; older ones have expired) in task order, then pending tasks in queue
+// order, then in-flight tasks with their lease tokens (in token order, so
+// output is deterministic). Records share payload slices with the state;
+// callers must not modify them.
+func (s *state) snapshot(keysAfter int64) []record {
+	recs := make([]record, 0, 1+len(s.keys)+len(s.pending)+len(s.inFlight))
 	recs = append(recs, record{kind: kindSnapshot, seq: s.nextID, token: s.nextToken, done: uint64(s.done)})
+	keyRecs := make([]record, 0, len(s.keys))
+	for k, e := range s.keys {
+		if e.at > keysAfter {
+			keyRecs = append(keyRecs, record{kind: kindKey, key: k, seq: e.seq, at: e.at})
+		}
+	}
+	sort.Slice(keyRecs, func(i, j int) bool { return keyRecs[i].seq < keyRecs[j].seq })
+	recs = append(recs, keyRecs...)
 	taskRec := func(t *Task, token uint64, deadline int64) record {
 		return record{
 			kind:     kindTask,
@@ -220,7 +270,7 @@ func (k kind) String() string {
 	names := map[kind]string{
 		kindEnqueue: "enqueue", kindClaim: "claim", kindAck: "ack", kindNack: "nack",
 		kindRecover: "recover", kindSnapshot: "snapshot", kindTask: "task",
-		kindExtend: "extend", kindExpire: "expire",
+		kindExtend: "extend", kindExpire: "expire", kindKey: "key",
 	}
 	if n, ok := names[k]; ok {
 		return n

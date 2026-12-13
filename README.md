@@ -32,7 +32,7 @@ enqueue ──► [W0] ──► claim/lease ──► [W1] ──► side effec
 
 | Window | Failure | Defense |
 |---|---|---|
-| W0 | Crash before an enqueue is durable | fsync before `Enqueue` returns |
+| W0 | Crash before an enqueue is durable, or its response is lost | fsync before `Enqueue` returns; producer retries with an enqueue idempotency key |
 | Claim race | Two workers take the same task | Atomic claim under a single writer |
 | W1 | Worker dies holding a lease | Visibility timeout, then redelivery |
 | **W2** | Worker dies after the side effect, before the ack | Idempotency key committed atomically with the effect |
@@ -106,6 +106,17 @@ clock decides expiry, workers' clocks can be wrong without breaking anything.
   never superseded, so this log needs no compaction. `cmd/sink` serves it over
   HTTP; `sink.Client` never retries itself, but retrying `Apply` with the same
   key after a lost response is always safe.
+- **Enqueue idempotency keys.** A producer whose `Enqueue` response was lost
+  can't tell whether the task exists. `EnqueueIdempotent(key, payload)`
+  makes the retry safe. The first call creates the task; any later call with
+  the same key returns the same task ID with `created == false`, even after
+  the task is done. Keys are remembered for a dedup window (default 1 hour,
+  `WithDedupWindow`) measured from the first enqueue, on the queue's clock.
+  Like a lease, a key is dead at the instant its window ends. The key rides
+  in the enqueue record's otherwise unused ID slot, so logs written before
+  keys existed still open. Compaction writes one record per live key and
+  drops expired ones, which bounds key memory on the disk queue. (The memory
+  queue never compacts, so it keeps every key.)
 - **Leases, visibility timeout and fencing.** `Claim` returns a `Lease` with a
   strictly increasing token and a deadline (default 30s,
   `WithVisibilityTimeout`). The deadline is authoritative: at that instant the
@@ -150,6 +161,9 @@ defer q.Close()
 
 id, _ := q.Enqueue([]byte("send-welcome-email:42")) // durable once it returns
 
+// Safe to retry after a timeout: the same key always yields the same task.
+id, created, _ := q.EnqueueIdempotent("welcome-email:user-42", []byte("..."))
+
 c, err := q.Claim() // queue.ErrEmpty when nothing is available
 if err != nil { /* ... */ }
 
@@ -174,11 +188,12 @@ You don't need Go installed: tests run in a `golang:1.25` container.
 
 Highlights:
 
-- **Contract suite** (`queue/queuetest`): 22 behaviors every backend must
+- **Contract suite** (`queue/queuetest`): 27 behaviors every backend must
   have, including a 16-goroutine claim race and the lease-expiry rules. It runs
   against the memory queue, the disk queue, and the HTTP client in front of
-  each (44 runs through a real HTTP server).
-- **Replay test** (`queue/state_test.go`): 5,000 random operations, replayed,
+  each (54 runs through a real HTTP server).
+- **Replay test** (`queue/state_test.go`): 5,000 random operations (including
+  keyed enqueues that dedupe, expire and are reused), replayed,
   must rebuild identical state.
 - **Torn-write test** (`internal/wal/wal_test.go`): the log is cut at **every byte
   offset**, and each cut must recover exactly the complete records before it.
@@ -198,6 +213,10 @@ Highlights:
   told "already applied".
 - **Compaction test** (`queue/compact_test.go`): after 3,000 random operations,
   replaying the compacted log must rebuild a state identical to the live one.
+  Keys still inside their window must survive compaction and a restart, and
+  expired ones must be dropped. Deliberately dropping all keys at compaction
+  fails this test, and treating a key as alive at the exact end of its window
+  fails the expiry test on all four backends.
 - **Multi-process test** (`e2e/`): builds the real binaries, runs a broker, a
   sink and 4 workers on 300 tasks, and SIGKILLs a random worker 6 times (by
   exact PID, from a registry of processes the test started), replacing each
@@ -223,11 +242,11 @@ Highlights:
   - [x] Broker HTTP API and Go client
   - [x] Worker loop with background lease renewal
   - [x] Multi-process test: kill workers, verify redelivery
-- [ ] **4. Idempotency layer**
+- [x] **4. Idempotency layer**
   - [x] Generic write-ahead log package shared by queue and sink
   - [x] Effects sink: durable, atomic apply-once keyed by idempotency key
   - [x] Workers apply effects through the sink; e2e requires zero duplicates
-  - [ ] Enqueue idempotency keys for producer retries
+  - [x] Enqueue idempotency keys for producer retries, with a dedup window
 - [ ] **5. Dead-letter queue** with exponential backoff
 - [ ] **6. Chaos harness and invariant verifier**: kills workers by exact PID,
   never by name pattern, all inside Docker Compose

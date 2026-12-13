@@ -50,6 +50,20 @@ func (c *Client) Enqueue(payload []byte) (queue.TaskID, error) {
 	return resp.ID, nil
 }
 
+func (c *Client) EnqueueIdempotent(key string, payload []byte) (queue.TaskID, bool, error) {
+	if len(key) == 0 || len(key) > queue.MaxKeyLen {
+		return "", false, queue.ErrInvalidKey
+	}
+	if len(payload) > queue.MaxPayload {
+		return "", false, queue.ErrPayloadTooLarge
+	}
+	var resp enqueueResponse
+	if _, err := c.do(http.MethodPost, "/v1/enqueue", enqueueRequest{Payload: payload, Key: key}, &resp); err != nil {
+		return "", false, err
+	}
+	return resp.ID, resp.Created, nil
+}
+
 func (c *Client) Claim() (queue.Claimed, error) {
 	var resp claimResponse
 	status, err := c.do(http.MethodPost, "/v1/claim", struct{}{}, &resp)
