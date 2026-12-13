@@ -65,7 +65,7 @@ clock decides expiry, workers' clocks can be wrong without breaking anything.
   to a sink. A record is applied **only after the sink accepts it**, so memory
   never runs ahead of disk. On any storage error the queue fails stop.
 - **Write-ahead log.** `internal/wal` is a generic crash-safe log of opaque
-  records, shared by the queue and (from phase 4) the effects sink. It stores frames as
+  records, shared by the queue and the effects sink. It stores frames as
   `[length u32][crc32c u32][body]`, where the CRC also covers the length. Each
   append is fsynced before it returns. On open:
   - a torn or zero-filled tail is truncated;
@@ -95,6 +95,17 @@ clock decides expiry, workers' clocks can be wrong without breaking anything.
   `Deadline`, so clock skew between machines can't cause lost leases.
   Handler panics become nacks; an unreachable broker means exponential backoff;
   SIGTERM finishes in-flight tasks before exiting.
+- **Effects sink (idempotency).** `sink.Store` is where side effects land.
+  `Apply(key, value)` checks whether the key was already applied, records the
+  effect, and fsyncs, all under one lock: there is no instant when the effect
+  exists but the key doesn't, or the reverse. The first call returns
+  `Applied: true`; every later call with the same key returns `Applied: false`
+  plus the **original** effect and writes nothing. That makes a worker that
+  dies after its side effect but before its ack (window W2) harmless: the
+  redelivered task's retry is absorbed. Each key is one log record that is
+  never superseded, so this log needs no compaction. `cmd/sink` serves it over
+  HTTP; `sink.Client` never retries itself, but retrying `Apply` with the same
+  key after a lost response is always safe.
 - **Leases, visibility timeout and fencing.** `Claim` returns a `Lease` with a
   strictly increasing token and a deadline (default 30s,
   `WithVisibilityTimeout`). The deadline is authoritative: at that instant the
@@ -111,6 +122,12 @@ Run a broker (writes its log under `data/`):
 
 ```sh
 go run ./cmd/broker -addr :8080 -data data/queue.log -visibility 30s
+```
+
+Run the effects sink:
+
+```sh
+go run ./cmd/sink -addr :8081 -data data/sink.log
 ```
 
 Run workers (each appends one line per completed side effect to the
@@ -171,6 +188,13 @@ Highlights:
   disk, which a test inside a container can't simulate. A second variant
   compacts every 7 operations; in testing, about 1 kill in 15 lands inside a
   compaction.
+- **Sink tests** (`sink/`): 64 goroutines race to apply the same key, 20
+  times over, in-process and over HTTP; exactly one may apply and all must
+  see its value. Deliberately releasing the lock between the check and the
+  write makes this fail (17 of 32 applied). A SIGKILL test kills a child 15
+  times mid-stream: every key it was told was applied must survive with its
+  value, and each new child re-applies keys from the previous one and must be
+  told "already applied".
 - **Compaction test** (`queue/compact_test.go`): after 3,000 random operations,
   replaying the compacted log must rebuild a state identical to the live one.
 - **Multi-process test** (`e2e/`): builds the real binaries, runs a broker and
@@ -195,6 +219,10 @@ Highlights:
   - [x] Worker loop with background lease renewal
   - [x] Multi-process test: kill workers, verify redelivery
 - [ ] **4. Idempotency layer**
+  - [x] Generic write-ahead log package shared by queue and sink
+  - [x] Effects sink: durable, atomic apply-once keyed by idempotency key
+  - [ ] Workers apply effects through the sink; e2e requires zero duplicates
+  - [ ] Enqueue idempotency keys for producer retries
 - [ ] **5. Dead-letter queue** with exponential backoff
 - [ ] **6. Chaos harness and invariant verifier**: kills workers by exact PID,
   never by name pattern, all inside Docker Compose
@@ -204,9 +232,11 @@ Highlights:
 
 ```
 cmd/broker/     the broker program: HTTP server, reaper, compaction
+cmd/sink/       the effects sink program
 cmd/worker/     the worker program with a demo handler that records side effects
 e2e/            multi-process tests that run the real binaries
 internal/wal/   checksummed write-ahead log, torn-tail recovery, lock file
+sink/           idempotent effects store, HTTP server and client
 worker/         claim/handle/ack loop with background lease renewal
 broker/
   protocol.go   wire types and error codes
