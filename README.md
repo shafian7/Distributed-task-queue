@@ -130,11 +130,12 @@ Run the effects sink:
 go run ./cmd/sink -addr :8081 -data data/sink.log
 ```
 
-Run workers (each appends one line per completed side effect to the
-effects file; the demo payload is `{"work_ms": 50, "fail_attempts": 0}`):
+Run workers. Each applies its task's side effect to the sink with the task
+ID as the idempotency key; the demo payload is
+`{"work_ms": 50, "fail_attempts": 0}`:
 
 ```sh
-go run ./cmd/worker -broker http://localhost:8080 -concurrency 4 -effects data/effects.log
+go run ./cmd/worker -broker http://localhost:8080 -sink http://localhost:8081 -concurrency 4
 ```
 
 Or use the queue directly from Go:
@@ -197,13 +198,17 @@ Highlights:
   told "already applied".
 - **Compaction test** (`queue/compact_test.go`): after 3,000 random operations,
   replaying the compacted log must rebuild a state identical to the live one.
-- **Multi-process test** (`e2e/`): builds the real binaries, runs a broker and
-  4 workers on 300 tasks, and SIGKILLs a random worker 6 times (by exact PID,
-  from a registry of processes the test started), replacing each one. Every
-  task must complete, killed workers' tasks must be redelivered, and any task
-  whose side effect happened twice must have an effect from a killed worker.
-  Typical run: 12 tasks redelivered; a duplicate effect in roughly 1 run in 4.
-  Those duplicates are window W2 caught live, and phase 4 eliminates them.
+- **Multi-process test** (`e2e/`): builds the real binaries, runs a broker, a
+  sink and 4 workers on 300 tasks, and SIGKILLs a random worker 6 times (by
+  exact PID, from a registry of processes the test started), replacing each
+  one. Read back from the sink, every task must have **exactly one** side
+  effect. Every retry the sink turned away must be of an effect first applied
+  by a worker that was killed, and the workers' count of those must match
+  the sink's. Typical run: about 11 tasks redelivered. In about 4 runs in 10
+  a kill lands between the effect and the ack (W2) and the sink absorbs the
+  retry. With the idempotency key deliberately broken (one key per attempt),
+  those runs fail with 301 effects for 300 tasks. Phase 6 will hit W2 on
+  purpose rather than by chance.
 
 ## Roadmap
 
@@ -221,7 +226,7 @@ Highlights:
 - [ ] **4. Idempotency layer**
   - [x] Generic write-ahead log package shared by queue and sink
   - [x] Effects sink: durable, atomic apply-once keyed by idempotency key
-  - [ ] Workers apply effects through the sink; e2e requires zero duplicates
+  - [x] Workers apply effects through the sink; e2e requires zero duplicates
   - [ ] Enqueue idempotency keys for producer retries
 - [ ] **5. Dead-letter queue** with exponential backoff
 - [ ] **6. Chaos harness and invariant verifier**: kills workers by exact PID,
@@ -233,7 +238,7 @@ Highlights:
 ```
 cmd/broker/     the broker program: HTTP server, reaper, compaction
 cmd/sink/       the effects sink program
-cmd/worker/     the worker program with a demo handler that records side effects
+cmd/worker/     the worker program; its demo handler applies effects to the sink
 e2e/            multi-process tests that run the real binaries
 internal/wal/   checksummed write-ahead log, torn-tail recovery, lock file
 sink/           idempotent effects store, HTTP server and client

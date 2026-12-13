@@ -6,7 +6,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,68 +13,102 @@ import (
 
 	"dtq/broker"
 	"dtq/queue"
+	"dtq/sink"
 )
 
-// Runs the real worker program against an in-process broker: every task's
-// side effect is recorded, and a task told to fail twice succeeds on the
-// third attempt with exactly one effect.
-func TestWorkerProgramRecordsEffects(t *testing.T) {
+type env struct {
+	q       queue.Queue
+	effects *sink.Store
+	cfg     config
+}
+
+func newEnv(t *testing.T) env {
+	t.Helper()
 	q := queue.NewMemory()
-	srv := httptest.NewServer(broker.NewServer(q, nil))
-	defer srv.Close()
-
-	payload := func(d demoTask) []byte { b, _ := json.Marshal(d); return b }
-	for i := 0; i < 20; i++ {
-		q.Enqueue(payload(demoTask{WorkMS: 1}))
+	qs := httptest.NewServer(broker.NewServer(q, nil))
+	st, err := sink.Open(filepath.Join(t.TempDir(), "sink.log"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	flaky, _ := q.Enqueue(payload(demoTask{FailAttempts: 2}))
+	ss := httptest.NewServer(sink.NewServer(st, nil))
+	t.Cleanup(func() { qs.Close(); ss.Close(); st.Close() })
+	return env{q: q, effects: st, cfg: config{brokerURL: qs.URL, sinkURL: ss.URL, concurrency: 4, poll: 5 * time.Millisecond}}
+}
 
-	effects := filepath.Join(t.TempDir(), "effects.log")
+func payload(d demoTask) []byte { b, _ := json.Marshal(d); return b }
+
+// runUntilDone runs the real worker program until the queue reports done
+// tasks, then stops it cleanly.
+func runUntilDone(t *testing.T, e env, done int) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		done <- run(ctx, config{brokerURL: srv.URL, concurrency: 4, effectsPath: effects, poll: 5 * time.Millisecond},
-			slog.New(slog.NewTextHandler(io.Discard, nil)))
-	}()
-
+	exited := make(chan error, 1)
+	go func() { exited <- run(ctx, e.cfg, slog.New(slog.NewTextHandler(io.Discard, nil))) }()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		st, _ := q.Stats()
-		if st.Done == 21 {
+		st, _ := e.q.Stats()
+		if st.Done == done {
 			break
 		}
 		if time.Now().After(deadline) {
+			cancel()
 			t.Fatalf("not all tasks done: %+v", st)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	cancel()
-	if err := <-done; err != nil {
+	if err := <-exited; err != nil {
 		t.Fatal(err)
 	}
+}
 
-	data, err := os.ReadFile(effects)
+// Every task's effect lands in the sink exactly once, and a task told to fail
+// twice applies its effect on the third attempt.
+func TestWorkerProgramAppliesEffects(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < 20; i++ {
+		e.q.Enqueue(payload(demoTask{WorkMS: 1}))
+	}
+	flaky, _ := e.q.Enqueue(payload(demoTask{FailAttempts: 2}))
+	runUntilDone(t, e, 21)
+
+	effects, _ := e.effects.Effects()
+	if len(effects) != 21 {
+		t.Fatalf("%d effects, want 21", len(effects))
+	}
+	got, ok, _ := e.effects.Get(string(flaky))
+	if !ok || !strings.HasPrefix(string(got.Value), "3 ") {
+		t.Fatalf("flaky task's effect = %q, want attempt 3", got.Value)
+	}
+	if st, _ := e.effects.Stats(); st.Duplicates != 0 {
+		t.Fatalf("Duplicates = %d with no crashes", st.Duplicates)
+	}
+}
+
+// Window W2, staged: a previous attempt applied the effect and died before
+// acking. The redelivered task must be acked without a second effect.
+func TestWorkerAcksAlreadyAppliedTask(t *testing.T) {
+	e := newEnv(t)
+	id, _ := e.q.Enqueue(payload(demoTask{}))
+	// Attempt 1 claims, performs its effect, and "dies": no ack.
+	c, err := e.q.Claim()
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) != 21 {
-		t.Fatalf("%d effect lines, want 21", len(lines))
+	if _, err := e.effects.Apply(string(id), []byte("1 99999")); err != nil {
+		t.Fatal(err)
 	}
-	perTask := map[string]int{}
-	for _, l := range lines {
-		f := strings.Fields(l)
-		if len(f) != 3 {
-			t.Fatalf("malformed effect line %q", l)
-		}
-		perTask[f[0]]++
-		if f[0] == string(flaky) && f[1] != "3" {
-			t.Fatalf("flaky task's effect on attempt %s, want 3", f[1])
-		}
+	// Its lease is abandoned; hand the task back as expiry would.
+	if err := e.q.Nack(c.Lease); err != nil {
+		t.Fatal(err)
 	}
-	for id, n := range perTask {
-		if n != 1 {
-			t.Fatalf("%s has %d effects", id, n)
-		}
+
+	runUntilDone(t, e, 1)
+	got, _, _ := e.effects.Get(string(id))
+	if string(got.Value) != "1 99999" {
+		t.Fatalf("effect = %q, want the first attempt's", got.Value)
+	}
+	if st, _ := e.effects.Stats(); st.Keys != 1 || st.Duplicates != 1 {
+		t.Fatalf("sink stats = %+v, want 1 key and 1 absorbed retry", st)
 	}
 }

@@ -1,4 +1,5 @@
-// Package e2e runs the real broker and worker binaries as separate processes.
+// Package e2e runs the real broker, sink and worker binaries as separate
+// processes.
 //
 // Process safety: every process is started by this test through os/exec, its
 // *exec.Cmd is kept in a registry, and signals go only to those exact PIDs via
@@ -7,11 +8,11 @@ package e2e
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math/rand"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -22,23 +23,29 @@ import (
 	"time"
 
 	"dtq/broker"
-	"dtq/queue"
+	"dtq/sink"
 )
 
-// buildBinaries compiles cmd/broker and cmd/worker into a temp dir.
-func buildBinaries(t *testing.T) (brokerBin, workerBin string) {
+type binaries struct{ broker, sink, worker string }
+
+// buildBinaries compiles cmd/broker, cmd/sink and cmd/worker into a temp dir.
+func buildBinaries(t *testing.T) binaries {
 	t.Helper()
 	_, thisFile, _, _ := runtime.Caller(0)
 	root := filepath.Dir(filepath.Dir(thisFile))
 	dir := t.TempDir()
-	for _, name := range []string{"broker", "worker"} {
+	for _, name := range []string{"broker", "sink", "worker"} {
 		cmd := exec.Command("go", "build", "-o", filepath.Join(dir, name), "./cmd/"+name)
 		cmd.Dir = root
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("build %s: %v\n%s", name, err, out)
 		}
 	}
-	return filepath.Join(dir, "broker"), filepath.Join(dir, "worker")
+	return binaries{
+		broker: filepath.Join(dir, "broker"),
+		sink:   filepath.Join(dir, "sink"),
+		worker: filepath.Join(dir, "worker"),
+	}
 }
 
 // procs is the registry of every process this test started.
@@ -97,12 +104,11 @@ func (p *procs) signal(t *testing.T, pid int, sig syscall.Signal) {
 	p.mu.Unlock()
 }
 
-// startBroker runs the broker binary and returns its PID and URL, read from
-// its "broker listening" log line.
-func startBroker(t *testing.T, ps *procs, bin, dataDir string) (int, string) {
+// startServer runs a server binary and returns its PID and URL, read from
+// the JSON log line whose msg is listening (it carries the bound address).
+func startServer(t *testing.T, ps *procs, listening string, bin string, args ...string) (int, string) {
 	t.Helper()
-	cmd := exec.Command(bin, "-addr", "127.0.0.1:0", "-data", filepath.Join(dataDir, "queue.log"),
-		"-visibility", "1s", "-reap-interval", "100ms")
+	cmd := exec.Command(bin, args...)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -113,7 +119,7 @@ func startBroker(t *testing.T, ps *procs, bin, dataDir string) (int, string) {
 		sc := bufio.NewScanner(stderr)
 		for sc.Scan() {
 			var line struct{ Msg, Addr string }
-			if json.Unmarshal(sc.Bytes(), &line) == nil && line.Msg == "broker listening" {
+			if json.Unmarshal(sc.Bytes(), &line) == nil && line.Msg == listening {
 				addrC <- line.Addr
 			}
 		}
@@ -122,45 +128,33 @@ func startBroker(t *testing.T, ps *procs, bin, dataDir string) (int, string) {
 	case addr := <-addrC:
 		return pid, "http://" + addr
 	case <-time.After(15 * time.Second):
-		t.Fatal("broker did not start listening")
+		t.Fatalf("%s did not start listening", bin)
 	}
 	return 0, ""
 }
 
-func startWorker(t *testing.T, ps *procs, bin, url, effects string, logTo io.Writer) int {
+func startBroker(t *testing.T, ps *procs, bin, dataDir string) (int, string) {
+	return startServer(t, ps, "broker listening", bin, "-addr", "127.0.0.1:0",
+		"-data", filepath.Join(dataDir, "queue.log"), "-visibility", "1s", "-reap-interval", "100ms")
+}
+
+func startSink(t *testing.T, ps *procs, bin, dataDir string) (int, string) {
+	return startServer(t, ps, "sink listening", bin, "-addr", "127.0.0.1:0",
+		"-data", filepath.Join(dataDir, "sink.log"))
+}
+
+func startWorker(t *testing.T, ps *procs, bin, brokerURL, sinkURL string, logTo io.Writer) int {
 	t.Helper()
-	cmd := exec.Command(bin, "-broker", url, "-concurrency", "2", "-effects", effects, "-poll", "10ms")
+	cmd := exec.Command(bin, "-broker", brokerURL, "-sink", sinkURL, "-concurrency", "2", "-poll", "10ms")
 	cmd.Stderr = logTo
 	return ps.start(t, cmd)
 }
 
-type effect struct {
-	task    string
-	attempt int
-	pid     int
-}
-
-func readEffects(t *testing.T, path string) []effect {
-	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out []effect
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		var e effect
-		if _, err := fmt.Sscanf(line, "%s %d %d", &e.task, &e.attempt, &e.pid); err != nil {
-			t.Fatalf("bad effect line %q: %v", line, err)
-		}
-		out = append(out, e)
-	}
-	return out
-}
-
-// Workers are SIGKILLed mid-run and replaced. Every task must still complete
-// (at-least-once), killed workers' tasks must be redelivered, and any
-// duplicate side effect must trace back to a killed worker: the crash landed
-// between the effect and the ack (window W2). Phase 4 removes those.
+// Workers are SIGKILLed mid-run and replaced. Every task must complete
+// (at-least-once) and its side effect must exist exactly once in the sink
+// (at-most-once), so effectively once. Each retry the sink absorbed must be
+// of an effect first applied by a killed worker: the crash landed between the
+// effect and the ack (window W2), and the idempotency key made it harmless.
 func TestWorkersKilledMidRun(t *testing.T) {
 	if testing.Short() {
 		t.Skip("multi-process test")
@@ -174,14 +168,14 @@ func TestWorkersKilledMidRun(t *testing.T) {
 	rng := rand.New(rand.NewSource(seed))
 	t.Logf("seed %d", seed)
 
-	brokerBin, workerBin := buildBinaries(t)
+	bin := buildBinaries(t)
 	dir := t.TempDir()
-	effects := filepath.Join(dir, "effects.log")
 	var workerLogs strings.Builder
 	logs := &syncWriter{w: &workerLogs}
 	ps := newProcs(t)
 
-	brokerPID, url := startBroker(t, ps, brokerBin, dir)
+	brokerPID, url := startBroker(t, ps, bin.broker, dir)
+	sinkPID, sinkURL := startSink(t, ps, bin.sink, dir)
 	client := broker.NewClient(url, nil)
 	defer client.Close()
 	for i := 0; i < tasks; i++ {
@@ -193,7 +187,7 @@ func TestWorkersKilledMidRun(t *testing.T) {
 
 	var live []int
 	for i := 0; i < workers; i++ {
-		live = append(live, startWorker(t, ps, workerBin, url, effects, logs))
+		live = append(live, startWorker(t, ps, bin.worker, url, sinkURL, logs))
 	}
 
 	// Chaos: kill a random live worker, start a replacement, repeat.
@@ -202,7 +196,7 @@ func TestWorkersKilledMidRun(t *testing.T) {
 		i := rng.Intn(len(live))
 		victim := live[i]
 		ps.signal(t, victim, syscall.SIGKILL)
-		live[i] = startWorker(t, ps, workerBin, url, effects, logs)
+		live[i] = startWorker(t, ps, bin.worker, url, sinkURL, logs)
 		t.Logf("kill %d: SIGKILL pid %d, replaced by pid %d", k+1, victim, live[i])
 	}
 
@@ -225,52 +219,87 @@ func TestWorkersKilledMidRun(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	// Clean shutdown, by exact PID.
+	// Clean shutdown of the workers, by exact PID. The sink stays up to be
+	// verified.
 	for _, pid := range live {
 		ps.signal(t, pid, syscall.SIGTERM)
 	}
 	ps.signal(t, brokerPID, syscall.SIGTERM)
 
-	// --- Verify ---
-	all := readEffects(t, effects)
-	byTask := map[string][]effect{}
-	for _, e := range all {
-		byTask[e.task] = append(byTask[e.task], e)
+	// --- Verify, from the sink ---
+	sc := sink.NewClient(sinkURL, nil)
+	defer sc.Close()
+	ctx := context.Background()
+	effects, err := sc.Effects(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats, err := sc.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps.signal(t, sinkPID, syscall.SIGTERM)
+
+	byTask := map[string]effectValue{}
+	for _, e := range effects {
+		if _, dup := byTask[e.Key]; dup {
+			t.Errorf("%s: side effect applied twice", e.Key)
+		}
+		byTask[e.Key] = parseEffect(t, e.Value)
 	}
 	for i := 1; i <= tasks; i++ {
-		id := string(queue.TaskID(fmt.Sprintf("t-%08d", i)))
-		if len(byTask[id]) == 0 {
-			t.Errorf("%s: no side effect recorded (lost task)", id)
+		id := fmt.Sprintf("t-%08d", i)
+		if _, ok := byTask[id]; !ok {
+			t.Errorf("%s: no side effect (lost task)", id)
 		}
 	}
 	if len(byTask) != tasks {
-		t.Errorf("%d distinct tasks have effects, want %d", len(byTask), tasks)
+		t.Errorf("%d tasks have effects, want %d", len(byTask), tasks)
 	}
 
-	redelivered, duplicates := 0, 0
-	for id, es := range byTask {
-		for _, e := range es {
-			if e.attempt > 1 {
-				redelivered++
-				break
-			}
+	// Retries the sink turned away. The worker logs each one with the
+	// original effect; that effect's worker must have been killed, or the
+	// queue redelivered a task whose worker was healthy.
+	absorbed := 0
+	for _, line := range strings.Split(logs.String(), "\n") {
+		var l struct{ Msg, Task, Original string }
+		if json.Unmarshal([]byte(line), &l) != nil || l.Msg != "effect already applied; acking" {
+			continue
 		}
-		if len(es) > 1 {
-			duplicates++
-			fromKilled := false
-			for _, e := range es {
-				fromKilled = fromKilled || ps.killed[e.pid]
-			}
-			if !fromKilled {
-				t.Errorf("%s has %d effects, none from a killed worker: %+v", id, len(es), es)
-			}
+		absorbed++
+		orig := parseEffect(t, []byte(l.Original))
+		if !ps.killed[orig.pid] {
+			t.Errorf("%s: retry absorbed, but its effect came from pid %d, which was not killed", l.Task, orig.pid)
 		}
 	}
-	if redelivered == 0 {
-		t.Errorf("no task finished on a later attempt; kills never caught a worker mid-task")
+	if uint64(absorbed) != stats.Duplicates {
+		t.Errorf("workers logged %d absorbed retries, sink counted %d", absorbed, stats.Duplicates)
 	}
-	t.Logf("%d tasks, %d kills: %d effects total, %d tasks redelivered, %d with duplicate effects (W2 window; fixed in phase 4)",
-		tasks, kills, len(all), redelivered, duplicates)
+
+	laterAttempt := 0
+	for _, v := range byTask {
+		if v.attempt > 1 {
+			laterAttempt++
+		}
+	}
+	if laterAttempt+absorbed == 0 {
+		t.Errorf("no task was redelivered; kills never caught a worker mid-task")
+	}
+	t.Logf("%d tasks, %d kills: %d effects; %d tasks finished on a later attempt (killed before the effect), "+
+		"%d retries absorbed by the sink (killed between effect and ack, W2)",
+		tasks, kills, len(effects), laterAttempt, absorbed)
+}
+
+type effectValue struct{ attempt, pid int }
+
+// parseEffect reads the demo handler's effect value, "attempt pid".
+func parseEffect(t *testing.T, v []byte) effectValue {
+	t.Helper()
+	var e effectValue
+	if _, err := fmt.Sscanf(string(v), "%d %d", &e.attempt, &e.pid); err != nil {
+		t.Fatalf("bad effect value %q: %v", v, err)
+	}
+	return e
 }
 
 // syncWriter lets several child processes share one log buffer.
