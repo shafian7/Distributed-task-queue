@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -131,5 +132,47 @@ func TestBrokerCompactsInBackground(t *testing.T) {
 	}
 	if st, _ := d.Stats(); st.Done != 50 {
 		t.Fatalf("Done = %d, want 50", st.Done)
+	}
+}
+
+// The retry flags reach the queue: a task nacked MaxAttempts times lands in
+// the DLQ, and the DLQ survives a broker restart.
+func TestBrokerRetryPolicy(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.retry = queue.RetryPolicy{MaxAttempts: 2}
+	c, stop := startBroker(t, cfg)
+	id, err := c.Enqueue([]byte("poison"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		cl, err := c.Claim()
+		if err != nil {
+			t.Fatalf("claim %d: %v", i+1, err)
+		}
+		if err := c.Nack(cl.Lease); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	c, stop = startBroker(t, cfg)
+	defer stop()
+	dead, err := c.Dead()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dead) != 1 || dead[0].Task.ID != id || dead[0].Task.Attempts != 2 || dead[0].Reason != queue.FailNacked {
+		t.Fatalf("Dead() = %+v", dead)
+	}
+}
+
+func TestBrokerRejectsBadRetryPolicy(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.retry = queue.RetryPolicy{BaseDelay: time.Minute, MaxDelay: time.Second}
+	err := run(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	if err == nil || !strings.Contains(err.Error(), "MaxDelay") {
+		t.Fatalf("run = %v, want a MaxDelay error", err)
 	}
 }

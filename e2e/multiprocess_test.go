@@ -133,9 +133,10 @@ func startServer(t *testing.T, ps *procs, listening string, bin string, args ...
 	return 0, ""
 }
 
-func startBroker(t *testing.T, ps *procs, bin, dataDir string) (int, string) {
-	return startServer(t, ps, "broker listening", bin, "-addr", "127.0.0.1:0",
-		"-data", filepath.Join(dataDir, "queue.log"), "-visibility", "1s", "-reap-interval", "100ms")
+func startBroker(t *testing.T, ps *procs, bin, dataDir string, extra ...string) (int, string) {
+	args := append([]string{"-addr", "127.0.0.1:0", "-data", filepath.Join(dataDir, "queue.log"),
+		"-visibility", "1s", "-reap-interval", "100ms"}, extra...)
+	return startServer(t, ps, "broker listening", bin, args...)
 }
 
 func startSink(t *testing.T, ps *procs, bin, dataDir string) (int, string) {
@@ -174,7 +175,10 @@ func TestWorkersKilledMidRun(t *testing.T) {
 	logs := &syncWriter{w: &workerLogs}
 	ps := newProcs(t)
 
-	brokerPID, url := startBroker(t, ps, bin.broker, dir)
+	// Real retry settings, but enough attempts that kills alone can never
+	// dead-letter a task: each kill costs a task at most one attempt.
+	brokerPID, url := startBroker(t, ps, bin.broker, dir, "-max-attempts", fmt.Sprint(kills+4),
+		"-backoff-base", "100ms", "-backoff-max", "500ms", "-backoff-jitter", "0.5")
 	sinkPID, sinkURL := startSink(t, ps, bin.sink, dir)
 	client := broker.NewClient(url, nil)
 	defer client.Close()
@@ -207,8 +211,8 @@ func TestWorkersKilledMidRun(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if st.Done == tasks {
-			if st.Pending != 0 || st.InFlight != 0 {
+		if st.Done+st.Dead == tasks {
+			if st.Dead != 0 || st.Pending != 0 || st.Delayed != 0 || st.InFlight != 0 {
 				t.Fatalf("done but stats %+v", st)
 			}
 			break

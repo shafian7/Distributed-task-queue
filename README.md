@@ -4,10 +4,11 @@ A distributed task queue in Go that aims for **effectively-once execution under
 worker failure**, and proves it with a chaos test that kills workers at the worst
 possible moments.
 
-> **Status: work in progress.** Phases 1–3 are done: a broker that persists
-> to disk and survives crashes, and worker processes that can be killed at any
-> time without losing tasks (see [Roadmap](#roadmap)). Duplicate side effects
-> are still possible; phase 4 removes them. Later phases are planned, not built.
+> **Status: work in progress.** Phases 1–5 are done: a broker that persists
+> to disk and survives crashes, worker processes that can be killed at any
+> time without losing tasks or duplicating side effects, and retries with
+> backoff and a dead-letter queue (see [Roadmap](#roadmap)). The chaos
+> harness and benchmarks (phases 6–7) are planned, not built.
 
 ## Why "effectively-once"
 
@@ -148,14 +149,18 @@ clock decides expiry, workers' clocks can be wrong without breaking anything.
   which is the behavior before this phase. Old logs still replay: a nack or
   expire record with ready time 0 means "straight back to the tail". The
   broker exposes the DLQ as `GET /v1/dead`, `POST /v1/dead/requeue` and
-  `POST /v1/dead/delete`.
+  `POST /v1/dead/delete`. The broker program does turn retries on by
+  default: 5 attempts, backoff from 1s doubling to at most 1m, jitter 0.5
+  (flags `-max-attempts`, `-backoff-base`, `-backoff-max`,
+  `-backoff-jitter`; a bad combination is refused at startup).
 
 ## Usage (current API)
 
 Run a broker (writes its log under `data/`):
 
 ```sh
-go run ./cmd/broker -addr :8080 -data data/queue.log -visibility 30s
+go run ./cmd/broker -addr :8080 -data data/queue.log -visibility 30s \
+  -max-attempts 5 -backoff-base 1s -backoff-max 1m -backoff-jitter 0.5
 ```
 
 Run the effects sink:
@@ -258,7 +263,19 @@ Highlights:
   a kill lands between the effect and the ack (W2) and the sink absorbs the
   retry. With the idempotency key deliberately broken (one key per attempt),
   those runs fail with 301 effects for 300 tasks. Phase 6 will hit W2 on
-  purpose rather than by chance.
+  purpose rather than by chance. The broker runs with real retry settings
+  but enough attempts that kills alone can't dead-letter a task, so the test
+  also requires an empty DLQ.
+- **Poison-task test** (`e2e/`): real broker, sink and 2 workers with
+  `-max-attempts 3`, a 300ms backoff base and no jitter. Two tasks that
+  always fail must land in the DLQ after exactly 3 attempts, and the
+  workers' logs must show the gaps between attempts were at least 300ms and
+  600ms. A task that succeeds on its third and last attempt must complete,
+  not be dead-lettered. The 30 healthy tasks all complete; poison tasks
+  leave no side effect. Then the broker is SIGKILLed and restarted on the
+  same log: the DLQ is intact, a requeued task comes back as attempt 1, and
+  a deleted one is gone. Starting the broker without the retry policy, or
+  with backoff zeroed, fails this test.
 
 ## Roadmap
 
@@ -278,9 +295,9 @@ Highlights:
   - [x] Effects sink: durable, atomic apply-once keyed by idempotency key
   - [x] Workers apply effects through the sink; e2e requires zero duplicates
   - [x] Enqueue idempotency keys for producer retries, with a dedup window
-- [ ] **5. Dead-letter queue** with exponential backoff
+- [x] **5. Dead-letter queue** with exponential backoff
   - [x] Retry policy, backoff with jitter, DLQ with requeue/delete, broker API
-  - [ ] Broker flags with real defaults; poison-task test with real processes
+  - [x] Broker flags with real defaults; poison-task test with real processes
 - [ ] **6. Chaos harness and invariant verifier**: kills workers by exact PID,
   never by name pattern, all inside Docker Compose
 - [ ] **7. Benchmarks**: throughput and p50/p99 latency at 1, 4 and 16 workers
@@ -288,7 +305,7 @@ Highlights:
 ## Layout
 
 ```
-cmd/broker/     the broker program: HTTP server, reaper, compaction
+cmd/broker/     the broker program: HTTP server, reaper, compaction, retry flags
 cmd/sink/       the effects sink program
 cmd/worker/     the worker program; its demo handler applies effects to the sink
 e2e/            multi-process tests that run the real binaries

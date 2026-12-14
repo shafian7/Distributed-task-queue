@@ -27,6 +27,7 @@ type config struct {
 	reapInterval    time.Duration
 	compactInterval time.Duration
 	compactMinBytes int64
+	retry           queue.RetryPolicy
 }
 
 func main() {
@@ -37,6 +38,10 @@ func main() {
 	flag.DurationVar(&cfg.reapInterval, "reap-interval", time.Second, "how often to return expired leases to the queue")
 	flag.DurationVar(&cfg.compactInterval, "compact-interval", time.Minute, "how often to consider compacting the log (0 disables)")
 	flag.Int64Var(&cfg.compactMinBytes, "compact-min-bytes", 1<<20, "only compact once the log is at least this big")
+	flag.IntVar(&cfg.retry.MaxAttempts, "max-attempts", 5, "claims a task gets before it is dead-lettered (0 = no limit)")
+	flag.DurationVar(&cfg.retry.BaseDelay, "backoff-base", time.Second, "wait after a task's first failed attempt; doubles each attempt (0 = retry at once)")
+	flag.DurationVar(&cfg.retry.MaxDelay, "backoff-max", time.Minute, "cap on the retry wait (0 = no cap)")
+	flag.Float64Var(&cfg.retry.Jitter, "backoff-jitter", 0.5, "randomize each wait down by up to this fraction, in [0, 1]")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -51,10 +56,13 @@ func main() {
 // run serves until ctx is cancelled, then shuts down cleanly. ready, if not
 // nil, receives the actual listen address once the broker accepts requests.
 func run(ctx context.Context, cfg config, log *slog.Logger, ready func(addr string)) error {
+	if err := cfg.retry.Validate(); err != nil {
+		return err // checked here so a bad flag is an error, not a panic
+	}
 	if err := os.MkdirAll(filepath.Dir(cfg.dataPath), 0o755); err != nil {
 		return err
 	}
-	q, err := queue.OpenDisk(cfg.dataPath, queue.WithVisibilityTimeout(cfg.visibility))
+	q, err := queue.OpenDisk(cfg.dataPath, queue.WithVisibilityTimeout(cfg.visibility), queue.WithRetryPolicy(cfg.retry))
 	if err != nil {
 		return err
 	}
@@ -62,7 +70,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger, ready func(addr stri
 	rec := q.Recovery()
 	st, _ := q.Stats()
 	log.Info("queue opened", "path", cfg.dataPath, "records", rec.Records, "truncated_bytes", rec.TruncatedBytes,
-		"pending", st.Pending, "in_flight", st.InFlight, "done", st.Done)
+		"pending", st.Pending, "delayed", st.Delayed, "in_flight", st.InFlight, "done", st.Done, "dead", st.Dead)
 
 	ln, err := net.Listen("tcp", cfg.addr)
 	if err != nil {
@@ -76,7 +84,9 @@ func run(ctx context.Context, cfg config, log *slog.Logger, ready func(addr stri
 	}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(ln) }()
-	log.Info("broker listening", "addr", ln.Addr().String(), "visibility", cfg.visibility)
+	log.Info("broker listening", "addr", ln.Addr().String(), "visibility", cfg.visibility,
+		"max_attempts", cfg.retry.MaxAttempts, "backoff_base", cfg.retry.BaseDelay,
+		"backoff_max", cfg.retry.MaxDelay, "backoff_jitter", cfg.retry.Jitter)
 	if ready != nil {
 		ready(ln.Addr().String())
 	}
@@ -112,7 +122,8 @@ func run(ctx context.Context, cfg config, log *slog.Logger, ready func(addr stri
 				continue
 			}
 			if n > 0 {
-				log.Info("expired leases returned to queue", "count", n)
+				st, _ := q.Stats()
+				log.Info("expired leases reaped", "count", n, "delayed", st.Delayed, "dead", st.Dead)
 			}
 		case <-compactC:
 			before := q.LogSize()
