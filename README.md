@@ -4,11 +4,13 @@ A distributed task queue in Go that aims for **effectively-once execution under
 worker failure**, and proves it with a chaos test that kills workers at the worst
 possible moments.
 
-> **Status: work in progress.** Phases 1–5 are done: a broker that persists
+> **Status: work in progress.** Phases 1–6 are done: a broker that persists
 > to disk and survives crashes, worker processes that can be killed at any
-> time without losing tasks or duplicating side effects, and retries with
-> backoff and a dead-letter queue (see [Roadmap](#roadmap)). The chaos
-> harness and benchmarks (phases 6–7) are planned, not built.
+> time without losing tasks or duplicating side effects, retries with
+> backoff and a dead-letter queue, and a chaos harness that kills workers
+> between the side effect and the ack while a verifier checks the
+> invariant (see [Roadmap](#roadmap)). Benchmarks (phase 7) are planned,
+> not built.
 
 ## Why "effectively-once"
 
@@ -205,6 +207,69 @@ if doWork(c.Task) == nil {
 }
 ```
 
+## The chaos harness
+
+```sh
+docker compose run --rm --build chaos            # 500 tasks, 6 workers
+docker compose run --rm chaos -seed 42 -tasks 2000
+```
+
+`cmd/chaos` starts a broker, a sink and a pool of workers as **its own child
+processes** inside one container, feeds the queue, and attacks until every
+task is done or dead-lettered:
+
+- **Kill at a crash point.** Workers run with `-chaos-prob`, which makes
+  them sometimes log `chaos point` and stall at `after_claim`,
+  `after_effect` (effect applied, ack not sent: W2) or `after_ack`. The
+  harness reads the line and SIGKILLs that exact worker while it stalls,
+  so kills land in the hard window on purpose, not by luck. The first stall
+  at each point is always killed, so every run covers all three.
+- **Random kill:** SIGKILL a worker at whatever it is doing.
+- **Freeze:** SIGSTOP a worker for longer than a lease, then SIGCONT it.
+  Its tasks are redelivered meanwhile, and it wakes up as a zombie.
+- **Broker kill:** SIGKILL the broker and restart it on the same log and
+  address while the producer is still enqueueing (retrying under
+  idempotency keys, which covers W0) and workers are mid-task.
+
+Every killed worker is replaced. **Process safety:** every signal goes
+through `chaos.Supervisor`, which holds the `*os.Process` of each command
+the harness started and refuses any other PID, or one that has already
+exited (so a recycled PID can't be hit). Nothing is ever signalled by name
+or pattern, and the harness kills all its children on the way out. The
+Compose service adds containment: no network (loopback only), no
+capabilities, a read-only root filesystem, an unprivileged user, and a
+process cap.
+
+When the queue drains, `chaos.Verify` checks, from the broker's final state,
+the sink's effects and the run's event log:
+
+1. nothing is left pending, delayed or in flight;
+2. each enqueue key became exactly one task, and done + dead = tasks;
+3. the DLQ holds exactly the poison tasks, each after `max-attempts` claims;
+4. every healthy task has **exactly one** side effect; poison tasks none;
+5. every redelivery the sink absorbed followed an attempt that was never
+   acked (its worker was killed, or reported a failure, lost lease or
+   failed ack). A redelivered *acked* task would fail here;
+6. the sink's duplicate count matches the absorbed retries workers logged,
+   within the sink answers a worker provably never saw;
+7. kills had the expected consequences: after `after_claim` the killed
+   worker left no effect; after `after_effect` the effect is its own **and**
+   a later retry was absorbed (W2 survived); after `after_ack` no later
+   attempt reached the sink;
+8. coverage: all three crash points, random kills, freezes, broker kills
+   and absorbed retries actually happened.
+
+It prints a JSON report and exits 1 on any violation. Each run's queue and
+sink logs, every process's output, the harness's actions, the event log
+and `report.json` are kept in `chaos-out/run-<time>-<seed>/`.
+
+A typical default run (about 10s): 500 tasks, 3 poison, about 47 kills at
+crash points (16 between effect and ack), 11 random kills, 2 freezes,
+3 broker kills, about 20 retries absorbed by the sink, zero violations.
+Two deliberate bugs, each caught by the harness: a sink key per attempt
+(157 effects for 148 tasks), and acking a task before running it (tasks
+done with no effect, poison tasks never dead-lettered).
+
 ## Running the tests
 
 You don't need Go installed: tests run in a `golang:1.25` container.
@@ -258,14 +323,20 @@ Highlights:
   exact PID, from a registry of processes the test started), replacing each
   one. Read back from the sink, every task must have **exactly one** side
   effect. Every retry the sink turned away must be of an effect first applied
-  by a worker that was killed, and the workers' count of those must match
-  the sink's. Typical run: about 11 tasks redelivered. In about 4 runs in 10
+  by a worker that was killed or itself reported the attempt unacked (a
+  lease can expire without a kill if renewal is starved of CPU), and the
+  workers' count of those must match the sink's. Typical run: about 11 tasks redelivered. In about 4 runs in 10
   a kill lands between the effect and the ack (W2) and the sink absorbs the
   retry. With the idempotency key deliberately broken (one key per attempt),
-  those runs fail with 301 effects for 300 tasks. Phase 6 will hit W2 on
-  purpose rather than by chance. The broker runs with real retry settings
+  those runs fail with 301 effects for 300 tasks. The chaos harness hits W2
+  on purpose rather than by chance. The broker runs with real retry settings
   but enough attempts that kills alone can't dead-letter a task, so the test
   also requires an empty DLQ.
+- **Chaos run** (`cmd/chaos`): a small but complete harness run (150 tasks,
+  every attack kind) inside the test suite, which must verify clean. The
+  verifier itself is unit-tested against 22 broken runs, one per way an
+  invariant can fail, and the supervisor against signalling this process,
+  its parent, PID 1 and an exited process.
 - **Poison-task test** (`e2e/`): real broker, sink and 2 workers with
   `-max-attempts 3`, a 300ms backoff base and no jitter. Two tasks that
   always fail must land in the DLQ after exactly 3 attempts, and the
@@ -298,8 +369,13 @@ Highlights:
 - [x] **5. Dead-letter queue** with exponential backoff
   - [x] Retry policy, backoff with jitter, DLQ with requeue/delete, broker API
   - [x] Broker flags with real defaults; poison-task test with real processes
-- [ ] **6. Chaos harness and invariant verifier**: kills workers by exact PID,
+- [x] **6. Chaos harness and invariant verifier**: kills workers by exact PID,
   never by name pattern, all inside Docker Compose
+  - [x] Worker crash points (after claim, after effect, after ack)
+  - [x] Supervisor that signals only processes it started
+  - [x] Verifier with 8 invariants, unit-tested against broken runs
+  - [x] Harness: point kills, random kills, freezes, broker kills
+  - [x] Docker Compose service with no network and no capabilities
 - [ ] **7. Benchmarks**: throughput and p50/p99 latency at 1, 4 and 16 workers
 
 ## Layout
@@ -308,6 +384,9 @@ Highlights:
 cmd/broker/     the broker program: HTTP server, reaper, compaction, retry flags
 cmd/sink/       the effects sink program
 cmd/worker/     the worker program; its demo handler applies effects to the sink
+cmd/chaos/      the chaos harness program
+chaos/          process supervisor (exact PIDs only) and invariant verifier
+compose.yaml    contained chaos run (with Dockerfile)
 e2e/            multi-process tests that run the real binaries
 internal/wal/   checksummed write-ahead log, torn-tail recovery, lock file
 sink/           idempotent effects store, HTTP server and client

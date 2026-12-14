@@ -262,8 +262,28 @@ func TestWorkersKilledMidRun(t *testing.T) {
 	}
 
 	// Retries the sink turned away. The worker logs each one with the
-	// original effect; that effect's worker must have been killed, or the
-	// queue redelivered a task whose worker was healthy.
+	// original effect. The queue may only have redelivered that task if the
+	// original attempt was never acked: its worker was killed, or it reported
+	// the attempt failed, its lease lost, or its ack failed (a lease can
+	// expire without a kill if renewal is starved of CPU).
+	type attempt struct {
+		pid  int
+		task string
+	}
+	unacked := map[attempt]bool{}
+	for _, line := range strings.Split(logs.String(), "\n") {
+		var l struct {
+			Msg, Task string
+			PID       int
+		}
+		if json.Unmarshal([]byte(line), &l) != nil {
+			continue
+		}
+		switch l.Msg {
+		case "task failed, will retry", "lease lost; result discarded", "ack failed; task may be redelivered":
+			unacked[attempt{l.PID, l.Task}] = true
+		}
+	}
 	absorbed := 0
 	for _, line := range strings.Split(logs.String(), "\n") {
 		var l struct{ Msg, Task, Original string }
@@ -272,8 +292,9 @@ func TestWorkersKilledMidRun(t *testing.T) {
 		}
 		absorbed++
 		orig := parseEffect(t, []byte(l.Original))
-		if !ps.killed[orig.pid] {
-			t.Errorf("%s: retry absorbed, but its effect came from pid %d, which was not killed", l.Task, orig.pid)
+		if !ps.killed[orig.pid] && !unacked[attempt{orig.pid, l.Task}] {
+			t.Errorf("%s: retry absorbed, but pid %d, which applied the effect, was not killed and "+
+				"never reported its attempt unacked\n%s", l.Task, orig.pid, linesAbout(logs.String(), l.Task))
 		}
 	}
 	if uint64(absorbed) != stats.Duplicates {
@@ -322,4 +343,15 @@ func (s *syncWriter) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.w.String()
+}
+
+// linesAbout returns the log lines that mention task, for failure messages.
+func linesAbout(logs, task string) string {
+	var out []string
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, `"`+task+`"`) {
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
 }

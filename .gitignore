@@ -2,3 +2,4 @@
 *.test
 *.out
 /data/
+/chaos-out/

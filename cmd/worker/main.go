@@ -10,6 +10,13 @@
 // sink under the idempotency key = task ID. If a previous attempt already
 // applied it (the worker died before acking), the sink says so and nothing
 // happens twice; the task is simply acked.
+//
+// For the chaos harness, -chaos-prob turns on crash points: at after_claim,
+// after_effect (the effect is applied, the ack not yet sent) and after_ack,
+// the worker may log "chaos point" and stall for -chaos-stall. The harness
+// reads that line and decides whether to SIGKILL this exact process while it
+// is stalled. The worker never kills itself; the stall just holds it at a
+// known point long enough for the harness to act.
 package main
 
 import (
@@ -18,8 +25,10 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math/rand"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -34,6 +43,9 @@ type config struct {
 	concurrency int
 	sinkURL     string
 	poll        time.Duration
+	chaosProb   float64
+	chaosStall  time.Duration
+	chaosSeed   int64
 }
 
 func main() {
@@ -42,6 +54,9 @@ func main() {
 	flag.IntVar(&cfg.concurrency, "concurrency", 1, "tasks to run at once")
 	flag.StringVar(&cfg.sinkURL, "sink", "http://localhost:8081", "effects sink base URL")
 	flag.DurationVar(&cfg.poll, "poll", 100*time.Millisecond, "wait after finding the queue empty")
+	flag.Float64Var(&cfg.chaosProb, "chaos-prob", 0, "chance of stalling at each crash point (0 disables; testing only)")
+	flag.DurationVar(&cfg.chaosStall, "chaos-stall", time.Second, "how long to stall at a crash point")
+	flag.Int64Var(&cfg.chaosSeed, "chaos-seed", 0, "seed for crash point choices (0 = time-based)")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("pid", os.Getpid())
@@ -59,13 +74,20 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 
 	q := broker.NewClient(cfg.brokerURL, nil)
 	defer q.Close()
-	log.Info("worker started", "broker", cfg.brokerURL, "sink", cfg.sinkURL, "concurrency", cfg.concurrency)
+	log.Info("worker started", "broker", cfg.brokerURL, "sink", cfg.sinkURL, "concurrency", cfg.concurrency,
+		"chaos_prob", cfg.chaosProb)
+	cp := newChaosPoints(cfg, log)
 	err := worker.Run(ctx, worker.Config{
 		Queue:        q,
-		Handler:      demoHandler(effects, log),
+		Handler:      demoHandler(effects, log, cp),
 		Concurrency:  cfg.concurrency,
 		PollInterval: cfg.poll,
 		Log:          log,
+		OnResult: func(r worker.Result) {
+			if r.Outcome == worker.Acked {
+				cp.at("after_ack", r.Task, true)
+			}
+		},
 	})
 	log.Info("worker stopped")
 	return err
@@ -78,11 +100,12 @@ type demoTask struct {
 	FailAttempts int `json:"fail_attempts"`
 }
 
-func demoHandler(effects *sink.Client, log *slog.Logger) worker.Handler {
+func demoHandler(effects *sink.Client, log *slog.Logger, cp *chaosPoints) worker.Handler {
 	pid := os.Getpid()
 	return func(ctx context.Context, t queue.Task) error {
 		var spec demoTask
 		_ = json.Unmarshal(t.Payload, &spec)
+		cp.at("after_claim", t, false)
 		select {
 		case <-time.After(time.Duration(spec.WorkMS) * time.Millisecond):
 		case <-ctx.Done():
@@ -104,6 +127,48 @@ func demoHandler(effects *sink.Client, log *slog.Logger) worker.Handler {
 			log.Info("effect already applied; acking", "task", t.ID, "attempt", t.Attempts,
 				"original", string(res.Effect.Value))
 		}
+		// The window between the side effect and the ack (W2).
+		cp.at("after_effect", t, res.Applied)
 		return nil
 	}
+}
+
+// chaosPoints stalls the worker at named points, at random, so the chaos
+// harness can kill it there. A nil *chaosPoints never stalls.
+type chaosPoints struct {
+	prob  float64
+	stall time.Duration
+	log   *slog.Logger
+	mu    sync.Mutex
+	rng   *rand.Rand
+}
+
+func newChaosPoints(cfg config, log *slog.Logger) *chaosPoints {
+	if cfg.chaosProb <= 0 {
+		return nil
+	}
+	seed := cfg.chaosSeed
+	if seed == 0 {
+		seed = time.Now().UnixNano()
+	}
+	return &chaosPoints{prob: cfg.chaosProb, stall: cfg.chaosStall, log: log, rng: rand.New(rand.NewSource(seed))}
+}
+
+// at maybe stalls at point for task t. applied says whether this attempt
+// applied the side effect itself (rather than finding it already applied).
+func (c *chaosPoints) at(point string, t queue.Task, applied bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	hit := c.rng.Float64() < c.prob
+	c.mu.Unlock()
+	if !hit {
+		return
+	}
+	// slog writes the line to stderr before returning, so the harness can
+	// see it while we stall.
+	c.log.Info("chaos point", "point", point, "task", t.ID, "attempt", t.Attempts, "applied", applied,
+		"stall", c.stall)
+	time.Sleep(c.stall)
 }

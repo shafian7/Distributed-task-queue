@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -111,4 +113,74 @@ func TestWorkerAcksAlreadyAppliedTask(t *testing.T) {
 	if st, _ := e.effects.Stats(); st.Keys != 1 || st.Duplicates != 1 {
 		t.Fatalf("sink stats = %+v, want 1 key and 1 absorbed retry", st)
 	}
+}
+
+// With chaos on at probability 1, every task stalls at all three crash
+// points, in order, and after_effect says whether this attempt applied the
+// effect.
+func TestWorkerChaosPoints(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.concurrency = 1
+	e.cfg.chaosProb = 1
+	e.cfg.chaosStall = time.Millisecond
+	e.cfg.chaosSeed = 1
+	id, _ := e.q.Enqueue(payload(demoTask{}))
+	// Pretend a crashed attempt already applied a second task's effect.
+	id2, _ := e.q.Enqueue(payload(demoTask{}))
+	if _, err := e.effects.Apply(string(id2), []byte("1 99")); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf syncBuffer
+	ctx, cancel := context.WithCancel(context.Background())
+	exited := make(chan error, 1)
+	go func() { exited <- run(ctx, e.cfg, slog.New(slog.NewJSONHandler(&buf, nil))) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for st, _ := e.q.Stats(); st.Done != 2; st, _ = e.q.Stats() {
+		if time.Now().After(deadline) {
+			t.Fatalf("not done: %+v", st)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	if err := <-exited; err != nil {
+		t.Fatal(err)
+	}
+
+	got := map[queue.TaskID][]string{}
+	for _, line := range strings.Split(buf.String(), "\n") {
+		var l struct {
+			Msg, Point string
+			Task       queue.TaskID
+			Applied    bool
+		}
+		if json.Unmarshal([]byte(line), &l) != nil || l.Msg != "chaos point" {
+			continue
+		}
+		got[l.Task] = append(got[l.Task], fmt.Sprintf("%s:%v", l.Point, l.Applied))
+	}
+	want := map[queue.TaskID][]string{
+		id:  {"after_claim:false", "after_effect:true", "after_ack:true"},
+		id2: {"after_claim:false", "after_effect:false", "after_ack:true"},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("chaos points = %v, want %v", got, want)
+	}
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }

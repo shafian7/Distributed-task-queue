@@ -1,0 +1,25 @@
+# The chaos harness, contained.
+#
+#   docker compose run --rm --build chaos              # default run
+#   docker compose run --rm --build chaos -seed 42     # extra flags go to the harness
+#
+# The harness starts the broker, sink and workers as its own children inside
+# this one container and signals only the PIDs it started. The container has
+# no network (loopback only), no capabilities, a read-only root filesystem,
+# runs as an unprivileged user and has a process cap, so nothing it does can
+# reach the host or other containers. Each run's data, logs and report.json
+# land in ./chaos-out/run-*.
+services:
+  chaos:
+    build: .
+    init: true                 # a real PID 1 reaps anything orphaned
+    network_mode: none
+    read_only: true
+    user: "65534:65534"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 512
+    mem_limit: 2g
+    cpus: 4
+    volumes:
+      - ./chaos-out:/out
