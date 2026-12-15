@@ -4,13 +4,9 @@ A distributed task queue in Go that aims for **effectively-once execution under
 worker failure**, and proves it with a chaos test that kills workers at the worst
 possible moments.
 
-> **Status: work in progress.** Phases 1–6 are done: a broker that persists
-> to disk and survives crashes, worker processes that can be killed at any
-> time without losing tasks or duplicating side effects, retries with
-> backoff and a dead-letter queue, and a chaos harness that kills workers
-> between the side effect and the ack while a verifier checks the
-> invariant (see [Roadmap](#roadmap)). Benchmarks (phase 7) are planned,
-> not built.
+> **Status:** all seven planned phases are done (see [Roadmap](#roadmap)).
+> The known limit is throughput: the broker fsyncs one record at a time
+> (see [Benchmarks](#benchmarks)).
 
 ## Why "effectively-once"
 
@@ -86,18 +82,15 @@ clock decides expiry, workers' clocks can be wrong without breaking anything.
 - **Broker.** `broker.NewServer` serves any `queue.Queue` over HTTP/JSON;
   `broker.Client` implements `queue.Queue` against it, mapping wire error codes
   back to the queue's errors so `errors.Is` works remotely. The client never
-  retries on its own: a request lost in transit may or may not have been
-  applied, and only the caller can decide what to do (phase 4 handles this).
+  retries on its own: a lost request may or may not have been applied, and
+  only the caller can decide (enqueue keys and the sink make retries safe).
   `cmd/broker` adds a background reaper, size-gated periodic compaction, and
   clean shutdown on SIGTERM.
 - **Worker.** `worker.Run` claims tasks, runs the handler, and acks or nacks.
-  While a handler runs, a background renewer extends the lease every third of
-  its length. If renewal reports the lease lost, the handler's context is
-  cancelled (cause `worker.ErrLeaseLost`) and the result is not acked. Renewal
-  timing uses the lease's `TTL` on the worker's own clock, never the broker's
-  `Deadline`, so clock skew between machines can't cause lost leases.
-  Handler panics become nacks; an unreachable broker means exponential backoff;
-  SIGTERM finishes in-flight tasks before exiting.
+  A background renewer extends the lease every third of its length, timed on
+  the worker's own clock from the lease's `TTL`, so clock skew can't lose
+  leases. If the lease is lost, the handler's context is cancelled and the
+  result is not acked. Panics become nacks; SIGTERM finishes in-flight tasks.
 - **Effects sink (idempotency).** `sink.Store` is where side effects land.
   `Apply(key, value)` checks whether the key was already applied, records the
   effect, and fsyncs, all under one lock: there is no instant when the effect
@@ -105,21 +98,17 @@ clock decides expiry, workers' clocks can be wrong without breaking anything.
   `Applied: true`; every later call with the same key returns `Applied: false`
   plus the **original** effect and writes nothing. That makes a worker that
   dies after its side effect but before its ack (window W2) harmless: the
-  redelivered task's retry is absorbed. Each key is one log record that is
-  never superseded, so this log needs no compaction. `cmd/sink` serves it over
-  HTTP; `sink.Client` never retries itself, but retrying `Apply` with the same
-  key after a lost response is always safe.
+  redelivered task's retry is absorbed. `cmd/sink` serves it over HTTP, and
+  retrying `Apply` with the same key after a lost response is always safe.
 - **Enqueue idempotency keys.** A producer whose `Enqueue` response was lost
   can't tell whether the task exists. `EnqueueIdempotent(key, payload)`
   makes the retry safe. The first call creates the task; any later call with
   the same key returns the same task ID with `created == false`, even after
   the task is done. Keys are remembered for a dedup window (default 1 hour,
   `WithDedupWindow`) measured from the first enqueue, on the queue's clock.
-  Like a lease, a key is dead at the instant its window ends. The key rides
-  in the enqueue record's otherwise unused ID slot, so logs written before
-  keys existed still open. Compaction writes one record per live key and
-  drops expired ones, which bounds key memory on the disk queue. (The memory
-  queue never compacts, so it keeps every key.)
+  Like a lease, a key is dead at the instant its window ends. Compaction
+  keeps live keys and drops expired ones, which bounds key memory on the
+  disk queue.
 - **Leases, visibility timeout and fencing.** `Claim` returns a `Lease` with a
   strictly increasing token and a deadline (default 30s,
   `WithVisibilityTimeout`). The deadline is authoritative: at that instant the
@@ -129,7 +118,6 @@ clock decides expiry, workers' clocks can be wrong without breaking anything.
   `Extend` renews a live lease for long-running work. Only the queue's clock
   decides expiry (injectable with `WithClock`), and the deadline is stored in
   the log, so replay stays deterministic.
-
 - **Retries, backoff and the dead-letter queue.** `WithRetryPolicy` sets
   `MaxAttempts`, `BaseDelay`, `MaxDelay` and `Jitter`. A failed attempt (a
   `Nack`, or a lease that expired because the worker crashed or hung) waits
@@ -147,10 +135,8 @@ clock decides expiry, workers' clocks can be wrong without breaking anything.
   `Requeue(id)` sends a task back with its attempts reset, and
   `DeleteDead(id)` discards it. `Stats` reports `Delayed` and `Dead`.
 
-  The zero policy (the library default) retries immediately with no limit,
-  which is the behavior before this phase. Old logs still replay: a nack or
-  expire record with ready time 0 means "straight back to the tail". The
-  broker exposes the DLQ as `GET /v1/dead`, `POST /v1/dead/requeue` and
+  The zero policy (the library default) retries immediately with no limit.
+  The broker exposes the DLQ as `GET /v1/dead`, `POST /v1/dead/requeue` and
   `POST /v1/dead/delete`. The broker program does turn retries on by
   default: 5 attempts, backoff from 1s doubling to at most 1m, jitter 0.5
   (flags `-max-attempts`, `-backoff-base`, `-backoff-max`,
@@ -232,13 +218,10 @@ task is done or dead-lettered:
   idempotency keys, which covers W0) and workers are mid-task.
 
 Every killed worker is replaced. **Process safety:** every signal goes
-through `chaos.Supervisor`, which holds the `*os.Process` of each command
-the harness started and refuses any other PID, or one that has already
-exited (so a recycled PID can't be hit). Nothing is ever signalled by name
-or pattern, and the harness kills all its children on the way out. The
-Compose service adds containment: no network (loopback only), no
-capabilities, a read-only root filesystem, an unprivileged user, and a
-process cap.
+through `chaos.Supervisor`, which refuses any PID it did not start or that
+has already exited, so nothing is signalled by name or pattern and a
+recycled PID can't be hit. The Compose service has no network, no
+capabilities, a read-only root filesystem and an unprivileged user.
 
 When the queue drains, `chaos.Verify` checks, from the broker's final state,
 the sink's effects and the run's event log:
@@ -259,16 +242,51 @@ the sink's effects and the run's event log:
 8. coverage: all three crash points, random kills, freezes, broker kills
    and absorbed retries actually happened.
 
-It prints a JSON report and exits 1 on any violation. Each run's queue and
-sink logs, every process's output, the harness's actions, the event log
-and `report.json` are kept in `chaos-out/run-<time>-<seed>/`.
+It prints a JSON report, exits 1 on any violation, and keeps all logs in
+`chaos-out/run-<time>-<seed>/`. A typical run (about 10s): 500 tasks, about
+47 kills at crash points (16 between effect and ack), 11 random kills,
+2 freezes, 3 broker kills, about 20 retries absorbed, zero violations. Two
+deliberate bugs are each caught: a sink key per attempt, and acking a task
+before running it.
 
-A typical default run (about 10s): 500 tasks, 3 poison, about 47 kills at
-crash points (16 between effect and ack), 11 random kills, 2 freezes,
-3 broker kills, about 20 retries absorbed by the sink, zero violations.
-Two deliberate bugs, each caught by the harness: a sink key per attempt
-(157 effects for 148 tasks), and acking a task before running it (tasks
-done with no effect, poison tasks never dead-lettered).
+## Benchmarks
+
+```sh
+docker compose run --rm --build bench              # 1, 4 and 16 workers
+docker compose run --rm bench -work-ms 10          # with 10ms of work per task
+```
+
+`cmd/bench` starts a fresh broker and sink for each worker count (each
+worker process runs one task at a time). It measures **throughput** by
+draining a 3,000-task backlog, timed from the first side effect to the last
+in the sink, then **latency** by enqueueing 2,000 tasks at a steady half of
+that throughput, timed from each task's scheduled enqueue to its effect.
+Every task is fully durable: four fsyncs (enqueue, claim, ack, effect).
+
+Results on a MacBook Air, Docker Desktop, 4 CPUs, data on a Docker volume:
+
+| work per task | workers | throughput (tasks/s) | latency at (tasks/s) | p50 (ms) | p99 (ms) |
+|--:|--:|--:|--:|--:|--:|
+| 0 | 1 | 657 | 329 | 2.5 | 78.7 |
+| 0 | 4 | 627 | 314 | 2.5 | 260.0 |
+| 0 | 16 | 445 | 222 | 2.8 | 94.9 |
+| 10ms | 1 | 67 | 33 | 16.0 | 20.6 |
+| 10ms | 4 | 312 | 156 | 12.6 | 98.6 |
+| 10ms | 16 | 406 | 203 | 14.0 | 1367.2 |
+
+What this shows:
+
+- **The broker's fsyncs are the ceiling.** An fsync on this volume takes
+  about 0.29ms at the median, so four per task allow roughly 800 tasks/s.
+  The broker fsyncs one record at a time under one lock, so with empty tasks
+  more workers only queue up behind it. With 10ms of work, workers scale
+  (4 give 4.6x one) until they hit the same ceiling around 400–650 tasks/s.
+- **The tails are likely disk stalls.** The same probe saw occasional fsyncs
+  of up to about 290ms, which stop a serial broker completely. Runs vary a
+  lot: a repeat of the empty-task run gave 429, 317 and 326 tasks/s, with
+  p99 up to 1.3s.
+- **Group commit** (one fsync per batch of concurrent requests) is the
+  standard fix and the next roadmap item.
 
 ## Running the tests
 
@@ -302,81 +320,50 @@ Highlights:
   disk, which a test inside a container can't simulate. A second variant
   compacts every 7 operations; in testing, about 1 kill in 15 lands inside a
   compaction.
-- **Sink tests** (`sink/`): 64 goroutines race to apply the same key, 20
-  times over, in-process and over HTTP; exactly one may apply and all must
-  see its value. Deliberately releasing the lock between the check and the
-  write makes this fail (17 of 32 applied). A SIGKILL test kills a child 15
-  times mid-stream: every key it was told was applied must survive with its
-  value, and each new child re-applies keys from the previous one and must be
-  told "already applied".
+- **Sink tests** (`sink/`): 64 goroutines race to apply the same key; exactly
+  one may apply (releasing the lock between check and write makes 17 of 32
+  apply). A child SIGKILLed 15 times mid-stream must keep every key it was
+  told was applied, and the next child must be told "already applied".
 - **Compaction test** (`queue/compact_test.go`): after 3,000 random operations,
   replaying the compacted log must rebuild a state identical to the live one.
-  Keys still inside their window must survive compaction and a restart, and
-  expired ones must be dropped. A third test runs 3,000 operations with
-  retries and a moving clock: delayed and dead tasks (ready times, attempts,
-  reasons, times of death) must survive compaction and a restart exactly.
-  Deliberately dropping all keys at compaction
-  fails this test, and treating a key as alive at the exact end of its window
-  fails the expiry test on all four backends.
+  Live keys, delayed tasks and dead tasks must survive compaction and a
+  restart exactly; expired keys must be dropped.
 - **Multi-process test** (`e2e/`): builds the real binaries, runs a broker, a
   sink and 4 workers on 300 tasks, and SIGKILLs a random worker 6 times (by
   exact PID, from a registry of processes the test started), replacing each
-  one. Read back from the sink, every task must have **exactly one** side
-  effect. Every retry the sink turned away must be of an effect first applied
-  by a worker that was killed or itself reported the attempt unacked (a
-  lease can expire without a kill if renewal is starved of CPU), and the
-  workers' count of those must match the sink's. Typical run: about 11 tasks redelivered. In about 4 runs in 10
-  a kill lands between the effect and the ack (W2) and the sink absorbs the
-  retry. With the idempotency key deliberately broken (one key per attempt),
-  those runs fail with 301 effects for 300 tasks. The chaos harness hits W2
-  on purpose rather than by chance. The broker runs with real retry settings
-  but enough attempts that kills alone can't dead-letter a task, so the test
-  also requires an empty DLQ.
+  one. Every task must have **exactly one** side effect in the sink, and
+  every retry the sink absorbed must follow an attempt that was never acked.
+  With one sink key per attempt (a deliberate bug) it fails with 301 effects
+  for 300 tasks.
 - **Chaos run** (`cmd/chaos`): a small but complete harness run (150 tasks,
-  every attack kind) inside the test suite, which must verify clean. The
+  every attack kind) inside the test suite, which must verify clean. A tiny
+  benchmark run (`cmd/bench`) checks its numbers are sane. The
   verifier itself is unit-tested against 22 broken runs, one per way an
   invariant can fail, and the supervisor against signalling this process,
   its parent, PID 1 and an exited process.
 - **Poison-task test** (`e2e/`): real broker, sink and 2 workers with
   `-max-attempts 3`, a 300ms backoff base and no jitter. Two tasks that
-  always fail must land in the DLQ after exactly 3 attempts, and the
-  workers' logs must show the gaps between attempts were at least 300ms and
-  600ms. A task that succeeds on its third and last attempt must complete,
-  not be dead-lettered. The 30 healthy tasks all complete; poison tasks
-  leave no side effect. Then the broker is SIGKILLed and restarted on the
-  same log: the DLQ is intact, a requeued task comes back as attempt 1, and
-  a deleted one is gone. Starting the broker without the retry policy, or
-  with backoff zeroed, fails this test.
+  always fail must land in the DLQ after exactly 3 attempts, at least 300ms
+  then 600ms apart, with no side effect; a task that succeeds on its last
+  attempt must complete. After a broker SIGKILL and restart the DLQ is
+  intact, and requeue and delete work.
 
 ## Roadmap
 
 - [x] **1. In-memory queue**: claim/ack API, fencing tokens, contract tests
-- [x] **2. Disk persistence**: survives restart
-  - [x] Replayable state machine
-  - [x] CRC-framed write-ahead log with torn-tail recovery
-  - [x] Disk-backed queue, restart tests, SIGKILL durability test
-  - [x] Crash-safe log compaction
-- [x] **3. Multi-worker** with leases and visibility timeout
-  - [x] Lease deadlines, `Extend`, expiry and reaping in the core
-  - [x] Broker HTTP API and Go client
-  - [x] Worker loop with background lease renewal
-  - [x] Multi-process test: kill workers, verify redelivery
-- [x] **4. Idempotency layer**
-  - [x] Generic write-ahead log package shared by queue and sink
-  - [x] Effects sink: durable, atomic apply-once keyed by idempotency key
-  - [x] Workers apply effects through the sink; e2e requires zero duplicates
-  - [x] Enqueue idempotency keys for producer retries, with a dedup window
-- [x] **5. Dead-letter queue** with exponential backoff
-  - [x] Retry policy, backoff with jitter, DLQ with requeue/delete, broker API
-  - [x] Broker flags with real defaults; poison-task test with real processes
-- [x] **6. Chaos harness and invariant verifier**: kills workers by exact PID,
-  never by name pattern, all inside Docker Compose
-  - [x] Worker crash points (after claim, after effect, after ack)
-  - [x] Supervisor that signals only processes it started
-  - [x] Verifier with 8 invariants, unit-tested against broken runs
-  - [x] Harness: point kills, random kills, freezes, broker kills
-  - [x] Docker Compose service with no network and no capabilities
-- [ ] **7. Benchmarks**: throughput and p50/p99 latency at 1, 4 and 16 workers
+- [x] **2. Disk persistence**: replayable state machine, CRC-framed log,
+  SIGKILL durability test, crash-safe compaction
+- [x] **3. Multi-worker** with leases and visibility timeout: broker HTTP API,
+  worker loop with lease renewal, multi-process kill test
+- [x] **4. Idempotency layer**: effects sink with atomic apply-once, enqueue
+  idempotency keys with a dedup window
+- [x] **5. Dead-letter queue** with exponential backoff and jitter;
+  requeue/delete; poison-task test with real processes
+- [x] **6. Chaos harness and invariant verifier**: crash points, exact-PID
+  supervisor, 8 invariants, all inside Docker Compose
+- [x] **7. Benchmarks**: throughput and p50/p99 latency at 1, 4 and 16 workers
+- [ ] Next: group commit in the broker (one fsync per batch of concurrent
+  requests), which the benchmark shows is the throughput limit
 
 ## Layout
 
@@ -385,8 +372,9 @@ cmd/broker/     the broker program: HTTP server, reaper, compaction, retry flags
 cmd/sink/       the effects sink program
 cmd/worker/     the worker program; its demo handler applies effects to the sink
 cmd/chaos/      the chaos harness program
+cmd/bench/      the benchmark program
 chaos/          process supervisor (exact PIDs only) and invariant verifier
-compose.yaml    contained chaos run (with Dockerfile)
+compose.yaml    contained chaos and benchmark runs (with Dockerfile)
 e2e/            multi-process tests that run the real binaries
 internal/wal/   checksummed write-ahead log, torn-tail recovery, lock file
 sink/           idempotent effects store, HTTP server and client

@@ -25,7 +25,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,13 +32,11 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -243,7 +240,7 @@ func (h *harness) attack() (chaos.Input, error) {
 	var in chaos.Input
 
 	// A fixed broker address, so it can be restarted where workers expect it.
-	addr, err := freeAddr()
+	addr, err := chaos.FreeAddr()
 	if err != nil {
 		return in, err
 	}
@@ -508,16 +505,13 @@ func (h *harness) spawnWorker() error {
 		"-concurrency", fmt.Sprint(h.cfg.concurrency), "-poll", "10ms",
 		"-chaos-prob", fmt.Sprint(h.cfg.chaosProb), "-chaos-stall", h.cfg.stall.String(),
 		"-chaos-seed", fmt.Sprint(h.cfg.seed+int64(h.spawned)*7919))
-	var pidv atomic.Int64 // read by the log goroutine, which may start first
-	cmd.Stderr = &lineWriter{fn: func(line []byte) {
-		h.logLine("worker", int(pidv.Load()), line)
+	pid, err := h.sup.StartLogged("worker", cmd, func(pid int, line []byte) {
+		h.logLine("worker", pid, line)
 		h.onWorkerLine(line)
-	}}
-	pid, err := h.sup.Start("worker", cmd)
+	})
 	if err != nil {
 		return err
 	}
-	pidv.Store(int64(pid))
 	h.workers[pid] = false
 	return nil
 }
@@ -567,73 +561,16 @@ func (h *harness) startBroker() error {
 	return err
 }
 
-// startServer runs a server binary and waits for its listening log line,
-// which carries the bound address.
+// startServer runs a server binary and waits until it is listening.
 func (h *harness) startServer(name, listening string, args ...string) (int, string, error) {
-	addrC := make(chan string, 1)
 	cmd := exec.Command(filepath.Join(h.cfg.binDir, name), args...)
-	var pidv atomic.Int64
-	cmd.Stderr = &lineWriter{fn: func(line []byte) {
-		h.logLine(name, int(pidv.Load()), line)
-		var l struct{ Msg, Addr string }
-		if json.Unmarshal(line, &l) == nil && l.Msg == listening {
-			select {
-			case addrC <- l.Addr:
-			default:
-			}
-		}
-	}}
-	pid, err := h.sup.Start(name, cmd)
-	if err != nil {
-		return 0, "", err
-	}
-	pidv.Store(int64(pid))
-	exited, _ := h.sup.Exited(pid)
-	select {
-	case addr := <-addrC:
-		return pid, "http://" + addr, nil
-	case <-exited:
-		h.sup.Kill(pid) // forget it
-		return 0, "", fmt.Errorf("%s exited at startup (see logs)", name)
-	case <-time.After(15 * time.Second):
-		h.sup.Kill(pid)
-		return 0, "", fmt.Errorf("%s did not start listening", name)
-	}
+	return h.sup.StartServer(name, cmd, listening, func(pid int, line []byte) { h.logLine(name, pid, line) })
 }
 
 func (h *harness) logLine(name string, pid int, line []byte) {
 	h.logMu.Lock()
 	defer h.logMu.Unlock()
 	fmt.Fprintf(h.logFile, "%s %d %s\n", name, pid, line)
-}
-
-func freeAddr() (string, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", err
-	}
-	defer ln.Close()
-	return ln.Addr().String(), nil
-}
-
-// lineWriter calls fn for each complete line written to it. exec runs it on
-// one goroutine per process, and cmd.Wait returns only after the last line,
-// so nothing a killed process wrote is lost.
-type lineWriter struct {
-	buf []byte
-	fn  func([]byte)
-}
-
-func (w *lineWriter) Write(p []byte) (int, error) {
-	w.buf = append(w.buf, p...)
-	for {
-		i := bytes.IndexByte(w.buf, '\n')
-		if i < 0 {
-			return len(p), nil
-		}
-		w.fn(append([]byte(nil), w.buf[:i]...))
-		w.buf = w.buf[i+1:]
-	}
 }
 
 func writeEvents(path string, events []chaos.Event) error {

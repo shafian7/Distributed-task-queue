@@ -3,3 +3,4 @@
 *.out
 /data/
 /chaos-out/
+/bench-out/
