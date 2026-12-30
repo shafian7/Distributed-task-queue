@@ -355,3 +355,55 @@ func TestHelperSinkChild(t *testing.T) {
 		fmt.Printf("%s %s\n", key, val)
 	}
 }
+
+// Applies that share a batch: the first for a key wins, repeats get its value
+// and count as duplicates, and it all survives a reopen.
+func TestApplyBatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sink.log")
+	s := open(t, path)
+	mustApply(t, s, "old", "0")
+	ops := []*applyOp{
+		{key: "a", value: []byte("1")}, {key: "b", value: []byte("2")},
+		{key: "a", value: []byte("3")}, {key: "old", value: []byte("4")},
+	}
+	s.mu.Lock()
+	s.applyBatch(ops)
+	s.mu.Unlock()
+	for i, want := range []struct {
+		applied bool
+		value   string
+	}{{true, "1"}, {true, "2"}, {false, "1"}, {false, "0"}} {
+		if op := ops[i]; op.err != nil || op.res.Applied != want.applied || string(op.res.Effect.Value) != want.value {
+			t.Errorf("op %d = %+v, %v; want %+v", i, op.res, op.err, want)
+		}
+	}
+	if st := mustStats(t, s); st.Keys != 3 || st.Duplicates != 2 {
+		t.Errorf("Stats = %+v, want 3 keys, 2 duplicates", st)
+	}
+	s.Close()
+	s = open(t, path)
+	if got, _ := s.Effects(); len(got) != 3 || string(got[1].Value) != "1" {
+		t.Errorf("after reopen: %+v", got)
+	}
+}
+
+// When the write fails, nothing from the batch may become visible, but keys
+// that were already durable still answer.
+func TestFailedBatchLeavesNothing(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "sink.log"))
+	mustApply(t, s, "old", "0")
+	s.log.Close() // the next write fails
+	ops := []*applyOp{{key: "a"}, {key: "a"}, {key: "old"}}
+	s.mu.Lock()
+	s.applyBatch(ops)
+	s.mu.Unlock()
+	if ops[0].err == nil || ops[1].err == nil {
+		t.Errorf("applies in a failed batch = %v, %v; want errors", ops[0].err, ops[1].err)
+	}
+	if ops[2].err != nil || ops[2].res.Applied {
+		t.Errorf("repeat of a durable key = %+v, %v", ops[2].res, ops[2].err)
+	}
+	if _, ok, _ := s.Get("a"); ok {
+		t.Error("effect from a failed batch is visible")
+	}
+}

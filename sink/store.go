@@ -6,7 +6,7 @@
 // effect and dies before acking will have its task redelivered, and the retry
 // performs the same effect again. Because the check ("has this key been
 // applied?") and the write (record the effect) happen under one lock and are
-// made durable by one fsync, the retry finds the key and gets back the
+// made durable together, the retry finds the key and gets back the
 // original result instead of a second effect. There is no instant at which
 // the effect is visible but the key is not, or the other way round.
 //
@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"dtq/internal/group"
 	"dtq/internal/wal"
 )
 
@@ -77,6 +78,7 @@ type Stats struct {
 // Store is a durable set of applied effects. It is safe for concurrent use.
 type Store struct {
 	mu      sync.Mutex
+	group   group.Group[*applyOp]
 	log     *wal.Log
 	lock    *os.File
 	byKey   map[string]*Effect
@@ -85,7 +87,6 @@ type Store struct {
 	closed  bool
 	broken  error // set when a write failed; the store refuses further writes
 	recInfo wal.Info
-	buf     []byte
 }
 
 // Open opens or creates the store at path. Only one Store may have a path
@@ -133,32 +134,74 @@ func (s *Store) Apply(key string, value []byte) (Result, error) {
 	if len(value) > MaxValue {
 		return Result{}, ErrValueTooLarge
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return Result{}, ErrClosed
-	}
-	if e, ok := s.byKey[key]; ok {
-		s.dups++
-		return Result{Applied: false, Effect: e.clone()}, nil
-	}
-	if s.broken != nil {
-		return Result{}, s.broken
-	}
+	op := &applyOp{key: key, value: value, err: errUnfinished}
+	s.group.Do(&s.mu, op, s.applyBatch)
+	return op.res, op.err
+}
 
-	e := &Effect{Key: key, Value: append([]byte(nil), value...), At: time.Now().UTC()}
-	s.buf = encode(s.buf[:0], e)
-	if err := s.log.Append(s.buf); err != nil {
-		// The log may hold a partial record; only a reopen can tell whether
-		// this effect landed. Stop writing until then (fail-stop).
-		s.broken = fmt.Errorf("sink: write failed, restart required: %w", err)
-		return Result{}, s.broken
+// applyOp is one Apply call in a batch.
+type applyOp struct {
+	key   string
+	value []byte
+	res   Result
+	err   error
+}
+
+// errUnfinished is what callers see if the batch panicked before settling
+// their operation.
+var errUnfinished = errors.New("sink: internal error, outcome unknown")
+
+// applyBatch settles concurrent Apply calls with one fsync. New effects are
+// added to the store only once they are all durable, so nothing ever sees an
+// effect that a crash could undo. It must be called with mu held.
+func (s *Store) applyBatch(ops []*applyOp) {
+	if s.closed {
+		for _, op := range ops {
+			op.err = ErrClosed
+		}
+		return
 	}
-	if cap(s.buf) > 64<<10 {
-		s.buf = nil
+	now := time.Now().UTC()
+	fresh := make(map[string]*Effect) // first applied by this batch
+	var order []*Effect
+	var bodies [][]byte
+	if s.broken == nil {
+		for _, op := range ops {
+			if s.byKey[op.key] != nil || fresh[op.key] != nil {
+				continue
+			}
+			e := &Effect{Key: op.key, Value: append([]byte(nil), op.value...), At: now}
+			fresh[op.key] = e
+			order = append(order, e)
+			bodies = append(bodies, encode(nil, e))
+		}
+		if len(bodies) > 0 {
+			if err := s.log.Append(bodies...); err != nil {
+				// The log may hold part of the batch; only a reopen can tell
+				// which effects landed. Stop writing until then (fail-stop).
+				s.broken = fmt.Errorf("sink: write failed, restart required: %w", err)
+			}
+		}
 	}
-	s.add(e)
-	return Result{Applied: true, Effect: e.clone()}, nil
+	if s.broken == nil {
+		for _, e := range order {
+			s.add(e)
+		}
+	}
+	for _, op := range ops {
+		e, durable := s.byKey[op.key]
+		if !durable {
+			op.err = s.broken
+			continue
+		}
+		// The first op for a fresh key applied it; the rest are repeats.
+		applied := fresh[op.key] != nil
+		delete(fresh, op.key)
+		if !applied {
+			s.dups++
+		}
+		op.res, op.err = Result{Applied: applied, Effect: e.clone()}, nil
+	}
 }
 
 // Get returns the effect stored under key.
