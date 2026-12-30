@@ -65,22 +65,26 @@ container with no network and no capabilities.
 
 ## Benchmarks
 
-MacBook Air, Docker Desktop, 4 CPUs. Every task is fully durable (4 fsyncs).
+MacBook Air, Docker Desktop, 4 CPUs. Every enqueue, claim, ack and side effect
+is fsynced before it is acknowledged. **Group commit** lets requests that
+arrive together share one fsync. Median tasks/s, before → after:
 
-| work per task | 1 worker | 4 workers | 16 workers | p50 latency |
-|--:|--:|--:|--:|--:|
-| none | 657/s | 627/s | 445/s | ~2.5ms |
-| 10ms | 67/s | 312/s | 406/s | ~14ms |
+| work per task | 1 worker | 4 workers | 16 workers |
+|--:|--:|--:|--:|
+| none | 922 → 719 | 1003 → 1060 | **1247 → 4005** |
+| 10ms | 71 → 70 | 324 → 320 | **582 → 1236** |
 
-Throughput tops out around 400–650 tasks/s because the broker fsyncs one
-record at a time. Group commit (one fsync per batch) is the next step.
+With 16 workers, median latency stays around 2ms (12ms with 10ms of work). With
+few workers there is little to batch, so nothing is gained. Old and new builds
+were run alternately (5 pairs, 3 with work) because the disk is noisy: the
+16-worker runs with no work ranged over 636–1336 before and 2107–5653 after.
 
 ## Layout
 
 ```
 cmd/           broker, sink, worker, chaos and bench programs
 queue/         the queue: state machine, disk and memory backends, retries
-internal/wal/  checksummed write-ahead log
+internal/      checksummed write-ahead log, group commit
 sink/          apply-once effects store
 worker/        claim / run / ack loop with lease renewal
 broker/        HTTP server and client

@@ -13,8 +13,8 @@
 //     omission).
 //
 // Every task is fully durable: the broker fsyncs its enqueue, claim and ack
-// records and the sink fsyncs the effect, so the numbers include four
-// fsyncs per task. Processes are started and stopped through
+// records and the sink fsyncs the effect before answering. Requests that
+// arrive together share an fsync (group commit). Processes are started and stopped through
 // chaos.Supervisor, by exact PID. Run it under Docker Compose (see
 // compose.yaml) for a contained, repeatable environment.
 package main
