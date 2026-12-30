@@ -265,3 +265,85 @@ func TestLockIsExclusive(t *testing.T) {
 	}
 	g.Close()
 }
+
+// A batch is all or nothing: cut the file at every offset inside it, or
+// damage any byte of it, and the records before it survive but none of its
+// own do. Damaging a byte is what a power loss does when it persists only
+// some of a write's pages; it must not look like corruption.
+func TestBatchIsAtomic(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "log")
+	start := writeLog(t, path, [][]byte{[]byte("before")})[0]
+	l, _, err := Open(path, testFormat, func([]byte) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := [][]byte{[]byte("one"), []byte("twotwo"), []byte("three")}
+	if err := l.Append(batch...); err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	full, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, info, err := readLog(path)
+	if err != nil || len(got) != 4 || info.Records != 4 || string(got[1]) != "one" || string(got[3]) != "three" {
+		t.Fatalf("intact batch: %q, %+v, %v", got, info, err)
+	}
+
+	check := func(what string, data []byte) {
+		t.Helper()
+		p := filepath.Join(dir, "damaged")
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := readLog(p)
+		if err != nil || len(got) != 1 || string(got[0]) != "before" {
+			t.Fatalf("%s: records %q, err %v; want only %q", what, got, err, "before")
+		}
+	}
+	for cut := start; cut < int64(len(full)); cut++ {
+		check(fmt.Sprintf("cut at %d", cut), full[:cut])
+	}
+	for i := start + HeaderSize; i < int64(len(full)); i++ {
+		bad := append([]byte(nil), full...)
+		bad[i] ^= 0xff
+		check(fmt.Sprintf("byte %d damaged", i), bad)
+	}
+}
+
+// A call too big for one frame is split, and everything still reads back in
+// order.
+func TestHugeBatchIsSplit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log")
+	format := testFormat
+	format.MaxBody = 1 << 20
+	l, _, err := Open(path, format, func([]byte) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bodies [][]byte
+	for i := 0; i < 10; i++ {
+		b := make([]byte, 1<<20)
+		b[0] = byte(i + 1)
+		bodies = append(bodies, b)
+	}
+	if err := l.Append(bodies...); err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	next := byte(1)
+	l, info, err := Open(path, format, func(b []byte) error {
+		if len(b) != 1<<20 || b[0] != next {
+			return fmt.Errorf("record %d: %d bytes, tag %d", next, len(b), b[0])
+		}
+		next++
+		return nil
+	})
+	if err != nil || info.Records != 10 {
+		t.Fatalf("reopen: %+v, %v", info, err)
+	}
+	l.Close()
+}

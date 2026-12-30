@@ -12,6 +12,13 @@
 //	frame := length:u32 crc:u32 body[length]          (little endian)
 //	crc   := CRC32-C over the 4 length bytes, then body
 //
+// If the top bit of length is set, the frame is a batch: the other 31 bits
+// are the length, and the body is a sequence of (length:u32 record) entries.
+// A batch is one frame, not many, because a power loss can persist a write's
+// later pages without its earlier ones. Separate frames could then leave a
+// damaged record with intact ones after it, which is indistinguishable from
+// real corruption. As one frame, a batch survives whole or not at all.
+//
 // The CRC covers the length so that a corrupted length is detected instead of
 // silently misframing every record after it. What a body means is up to the
 // caller.
@@ -31,6 +38,15 @@ import (
 
 // HeaderSize is the size of each frame's header (length + CRC).
 const HeaderSize = 8
+
+const (
+	// batchFlag marks a frame's length field as belonging to a batch.
+	batchFlag = 1 << 31
+	// maxBatch bounds a batch frame's body. Bigger batches are split.
+	maxBatch = 4 << 20
+	// batchEntryHeader is the length prefix of each record in a batch.
+	batchEntryHeader = 4
+)
 
 // replaceSuffix names the temporary file Replace builds before renaming it
 // over the log. One left behind by a crash is incomplete by definition.
@@ -178,9 +194,15 @@ func (l *Log) scan(r io.Reader, start, size int64, replay func([]byte) error) (v
 		if _, err := io.ReadFull(br, hdr[:]); err != nil {
 			return off, n, false, err
 		}
-		length := int64(le.Uint32(hdr[:4]))
+		raw := le.Uint32(hdr[:4])
+		batch := raw&batchFlag != 0
+		length := int64(raw &^ batchFlag)
+		minLen, maxLen := int64(l.fmt.MinBody), int64(l.fmt.MaxBody)
+		if batch {
+			minLen, maxLen = batchEntryHeader, maxBatch
+		}
 		end := off + HeaderSize + length
-		if length < int64(l.fmt.MinBody) || length > int64(l.fmt.MaxBody) {
+		if length < minLen || length > maxLen {
 			return off, n, end < size, nil
 		}
 		if end > size {
@@ -196,22 +218,75 @@ func (l *Log) scan(r io.Reader, start, size int64, replay func([]byte) error) (v
 		if frameCRC(hdr[:4], body) != le.Uint32(hdr[4:]) {
 			return off, n, end < size, nil
 		}
-		if err := replay(body); err != nil {
+		records := 1
+		if batch {
+			records, err = l.replayBatch(body, replay)
+		} else {
+			err = replay(body)
+		}
+		if err != nil {
 			return off, n, false, fmt.Errorf("%w: offset %d: %v", ErrCorrupt, off, err)
 		}
-		n++
+		n += records
 		off = end
 	}
 	return off, n, false, nil
 }
 
-// Append writes one record and fsyncs it. On error the log may hold a partial
-// frame; the caller must stop writing and reopen (which truncates it).
-func (l *Log) Append(body []byte) error {
-	if len(body) < l.fmt.MinBody || len(body) > l.fmt.MaxBody {
-		return fmt.Errorf("wal: body of %d bytes outside [%d, %d]", len(body), l.fmt.MinBody, l.fmt.MaxBody)
+// replayBatch passes each record of a batch frame's body to replay.
+func (l *Log) replayBatch(b []byte, replay func([]byte) error) (n int, err error) {
+	for len(b) > 0 {
+		if len(b) < batchEntryHeader {
+			return n, errors.New("malformed batch")
+		}
+		size := int64(binary.LittleEndian.Uint32(b))
+		b = b[batchEntryHeader:]
+		if size < int64(l.fmt.MinBody) || size > int64(l.fmt.MaxBody) || size > int64(len(b)) {
+			return n, errors.New("malformed batch")
+		}
+		if err := replay(b[:size]); err != nil {
+			return n, err
+		}
+		b = b[size:]
+		n++
 	}
-	buf := appendFrame(l.buf[:0], body)
+	return n, nil
+}
+
+// Append writes records in order and fsyncs them. Several records share one
+// frame and one fsync, and after a crash either all or none of a frame's
+// records are there. (A call holding more than a few MiB is split into
+// several frames, each fsynced before the next is written.)
+//
+// On error the log may hold a partial frame, and earlier frames of a split
+// call may be durable; the caller must stop writing and reopen.
+func (l *Log) Append(bodies ...[]byte) error {
+	for _, b := range bodies {
+		if len(b) < l.fmt.MinBody || len(b) > l.fmt.MaxBody {
+			return fmt.Errorf("wal: body of %d bytes outside [%d, %d]", len(b), l.fmt.MinBody, l.fmt.MaxBody)
+		}
+	}
+	for len(bodies) > 0 {
+		n, size := 1, batchEntryHeader+len(bodies[0])
+		for n < len(bodies) && size+batchEntryHeader+len(bodies[n]) <= maxBatch {
+			size += batchEntryHeader + len(bodies[n])
+			n++
+		}
+		if err := l.appendFrameSync(bodies[:n]); err != nil {
+			return err
+		}
+		bodies = bodies[n:]
+	}
+	return nil
+}
+
+func (l *Log) appendFrameSync(bodies [][]byte) error {
+	var buf []byte
+	if len(bodies) == 1 {
+		buf = appendFrame(l.buf[:0], bodies[0])
+	} else {
+		buf = appendBatchFrame(l.buf[:0], bodies)
+	}
 	if cap(buf) <= 1<<20 {
 		l.buf = buf // reuse small buffers; let big ones be collected
 	}
@@ -300,6 +375,20 @@ func appendFrame(dst, body []byte) []byte {
 	le.PutUint32(hdr[4:], frameCRC(hdr[:4], body))
 	dst = append(dst, hdr[:]...)
 	return append(dst, body...)
+}
+
+func appendBatchFrame(dst []byte, bodies [][]byte) []byte {
+	le := binary.LittleEndian
+	start := len(dst)
+	dst = append(dst, make([]byte, HeaderSize)...)
+	for _, b := range bodies {
+		dst = le.AppendUint32(dst, uint32(len(b)))
+		dst = append(dst, b...)
+	}
+	hdr, body := dst[start:start+HeaderSize], dst[start+HeaderSize:]
+	le.PutUint32(hdr[:4], uint32(len(body))|batchFlag)
+	le.PutUint32(hdr[4:], frameCRC(hdr[:4], body))
+	return dst
 }
 
 func syncDir(dir string) error {
