@@ -12,6 +12,7 @@ import (
 type recordingSink struct{ recs []record }
 
 func (s *recordingSink) append(r record) error { s.recs = append(s.recs, r); return nil }
+func (s *recordingSink) flush() error          { return nil }
 func (s *recordingSink) close() error          { return nil }
 
 // Replaying the records an engine emitted must rebuild an identical state.

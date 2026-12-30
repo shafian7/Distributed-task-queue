@@ -36,6 +36,9 @@ func writeLog(t *testing.T, path string, recs []record) []int64 {
 		if err := s.append(r); err != nil {
 			t.Fatal(err)
 		}
+		if err := s.flush(); err != nil {
+			t.Fatal(err)
+		}
 		ends = append(ends, l.Size())
 	}
 	return ends

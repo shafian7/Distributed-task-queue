@@ -107,21 +107,26 @@ func openLog(path string, st *state) (*wal.Log, RecoveryInfo, error) {
 
 // logSink adapts a wal.Log to the engine's sink interface.
 type logSink struct {
-	log *wal.Log
-	buf []byte
+	log     *wal.Log
+	pending [][]byte // encoded, waiting for flush
 }
 
 var _ sink = (*logSink)(nil)
 
 func (s *logSink) append(r record) error {
-	body, err := encodeBody(s.buf[:0], r)
+	body, err := encodeBody(nil, r)
 	if err != nil {
 		return err
 	}
-	if cap(body) <= 1<<20 {
-		s.buf = body
-	}
-	return s.log.Append(body)
+	s.pending = append(s.pending, body)
+	return nil
+}
+
+func (s *logSink) flush() error {
+	err := s.log.Append(s.pending...)
+	clear(s.pending) // let the bodies be collected
+	s.pending = s.pending[:0]
+	return err
 }
 
 func (s *logSink) close() error { return s.log.Close() }
